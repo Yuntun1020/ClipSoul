@@ -42,7 +42,9 @@ std::optional<HistoryItem> ContinuousPasteCursor::NextFromSelection(const std::v
         if (found != items.end()) {
             next_index_ = (static_cast<size_t>(std::distance(items.begin(), found)) + 1) % items.size();
         }
-    } else if (next_index_ >= items.size()) {
+    }
+    // The last pasted row may have been deleted while the history shrank.
+    if (next_index_ >= items.size()) {
         next_index_ = 0;
     }
 

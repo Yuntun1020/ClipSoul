@@ -25,6 +25,27 @@ ClipSoul::CapturedContent TextContent(std::wstring text) {
 }
 } // namespace
 
+TEST_CASE(HistoryCountIgnoresPageLimitAndHonorsFilters) {
+    ClipSoul::HistoryStore store;
+    store.Open(TempDbPath(L"count-filtered.db"));
+    for (int i = 1; i <= 4; ++i) {
+        auto row = TextContent(L"example " + std::to_wstring(i));
+        row.created_at_unix = i;
+        REQUIRE(store.Add(row));
+    }
+    ClipSoul::HistoryQuery q;
+    q.limit = 1;
+    q.start_unix = 2;
+    q.end_unix = 3;
+    q.kinds = {ClipSoul::ClipboardKind::Text};
+    REQUIRE_EQ(store.Count(q), 2);
+    q.text = L"example";
+    REQUIRE_EQ(store.Count(q), 2);
+    q.text.clear();
+    q.kinds = {ClipSoul::ClipboardKind::Files};
+    REQUIRE_EQ(store.Count(q), 0);
+}
+
 TEST_CASE(HistoryQueryCanShowFavoriteBookmarksInHistoryWithoutPhrases) {
     ClipSoul::HistoryStore store;
     store.Open(TempDbPath(L"history-with-bookmarks.db"));

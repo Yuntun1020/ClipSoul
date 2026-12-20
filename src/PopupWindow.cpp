@@ -758,7 +758,7 @@ void PopupWindow::Show(HWND target) {
     UpdateSearchEditBounds();
     SyncSearchEdit();
     SetTimer(hwnd_, kOutsideClickTimer, 50, nullptr);
-    if (PopupShouldAutoFocusSearchOnShow(search_edit_ != nullptr)) {
+    if (activate_on_show && PopupShouldAutoFocusSearchOnShow(search_edit_ != nullptr)) {
         search_focused_ = true;
         search_caret_on_ = true;
         // 预览启动就是 q.focus()，搜索框下的墨线在呼出时从左展开（200ms）。
@@ -1311,8 +1311,9 @@ bool PopupWindow::PasteSelectedForContinuousPaste() {
         return false;
     }
     BeginTransientHideSuppression();
-    paste_controller_.SendPaste(paste_target_, PasteShortcutOptions{false});
+    const bool sent = paste_controller_.SendPaste(paste_target_);
     EndTransientHideSuppressionSoon();
+    if (!sent) return false;
     // 粘贴完立刻把高亮推到下一条：这样「下一次按下去会粘贴哪一条」和屏幕上的高亮
     // 永远是同一条。少了这一步就会一直重复粘贴同一条，高亮也不再跟着走。
     AdvanceSelectionAfterContinuousPaste();
@@ -1964,12 +1965,9 @@ void PopupWindow::RaiseAboveShellSurface() {
         KillTimer(hwnd_, kShellTopmostRaiseTimer);
         return;
     }
-    const bool activate_on_raise = PopupShowShouldActivate(keyboard_invocation_, shell_topmost_raise_);
-    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-    if (PopupSetWindowPosShouldUseNoActivate(activate_on_raise)) {
-        flags |= SWP_NOACTIVATE;
-    }
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    // Reassert z-order only. Never steal focus on a delayed timer.
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
     RECT popup_rect{};
     GetWindowRect(hwnd_, &popup_rect);
     const LONG_PTR ex_style = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
@@ -1980,9 +1978,6 @@ void PopupWindow::RaiseAboveShellSurface() {
     log += L" topmost=";
     log += (ex_style & WS_EX_TOPMOST) ? L"1" : L"0";
     DebugLog(log);
-    if (activate_on_raise) {
-        ActivatePopupWindow(hwnd_);
-    }
     const LONG remaining_ms = static_cast<LONG>(shell_topmost_raise_until_ - GetTickCount());
     if (PopupShellTopmostRaiseShouldExpire(shell_topmost_raise_, remaining_ms)) {
         shell_topmost_raise_ = false;
@@ -2052,7 +2047,6 @@ int PopupWindow::DesiredPopupLogicalHeight() const {
 }
 
 float PopupWindow::ExpandedExtraHeightForItem(const HistoryItem& item) const {
-    const auto& metrics = PopupMetrics();
     const float detail_width = std::max(40.0f, static_cast<float>(popup_logical_width_ - 140 - (multi_select_ ? 28 : 0)));
     if (item.kind == ClipboardKind::Image && !item.payload_path.empty()) return 128.0f;
     if(const auto cached=detail_height_cache_.find(item.id);cached!=detail_height_cache_.end() &&
@@ -2159,7 +2153,6 @@ float PopupWindow::ItemScrollHeight(int item_index) const {
         return 0.0f;
     }
     const auto& item = items_[item_index];
-    const bool expanded = expanded_item_id_ && *expanded_item_id_ == item.id;
     float height = static_cast<float>(metrics.card_height) + AnimatedExpandedHeight(item);
     if (const auto motion = row_transitions_.find(item.id); motion != row_transitions_.end()) {
         const float progress = RowMotionProgress(item.id);
@@ -2599,6 +2592,8 @@ void PopupWindow::DiscardDeviceResources() {
         ReleasePtr(bitmap);
     }
     image_preview_cache_.clear();
+    ReleasePtr(detail_preview_);
+    detail_preview_path_.clear();
     ReleasePtr(text_brush_);
     ReleasePtr(muted_brush_);
     ReleasePtr(accent_brush_);
@@ -2617,10 +2612,27 @@ ID2D1Bitmap* PopupWindow::LoadImagePreviewBitmap(const std::filesystem::path& pa
         return found->second;
     }
 
+    auto* bitmap = DecodeImagePreview(path, PopupImageFilePreviewDecodePixelLimit());
+    // Sixteen entries cover the visible rows even at the largest supported height.
+    while(image_preview_cache_.size()>=16){auto it=image_preview_cache_.begin();ReleasePtr(it->second);image_preview_cache_.erase(it);}
+    image_preview_cache_[key] = bitmap;
+    return bitmap;
+}
+
+ID2D1Bitmap* PopupWindow::DetailPreview(const std::filesystem::path& path, bool load) {
+    // Keep only the last expanded image at detail resolution.
+    if (path != detail_preview_path_ && load) {
+        ReleasePtr(detail_preview_);
+        detail_preview_path_ = path;
+        detail_preview_ = DecodeImagePreview(path, PopupImagePreviewDecodePixelLimit());
+    }
+    return path == detail_preview_path_ && detail_preview_ ? detail_preview_ : CachedImagePreviewBitmap(path);
+}
+
+ID2D1Bitmap* PopupWindow::DecodeImagePreview(const std::filesystem::path& path, unsigned max_dimension) {
     ID2D1Bitmap* bitmap = nullptr;
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
-        image_preview_cache_[key] = nullptr;
         return nullptr;
     }
     const auto size = file.tellg();
@@ -2632,7 +2644,6 @@ ID2D1Bitmap* PopupWindow::LoadImagePreviewBitmap(const std::filesystem::path& pa
         header->biSize < sizeof(BITMAPINFOHEADER) || header->biWidth <= 0 || header->biHeight == 0 ||
         header->biHeight == LONG_MIN || header->biPlanes != 1 ||
         (header->biBitCount != 32 && header->biBitCount != 24)) {
-        image_preview_cache_[key] = nullptr;
         return nullptr;
     }
 
@@ -2644,14 +2655,12 @@ ID2D1Bitmap* PopupWindow::LoadImagePreviewBitmap(const std::filesystem::path& pa
     const size_t pixel_offset = header_size;
     const size_t required = pixel_offset + row_stride * static_cast<size_t>(height);
     if (required > static_cast<size_t>(size)) {
-        image_preview_cache_[key] = nullptr;
         return nullptr;
     }
 
     const SIZE target = PopupPreviewDecodeSize(static_cast<unsigned>(width), static_cast<unsigned>(height),
-                                               PopupImagePreviewDecodePixelLimit());
+                                               max_dimension);
     if (target.cx <= 0 || target.cy <= 0) {
-        image_preview_cache_[key] = nullptr;
         return nullptr;
     }
 
@@ -2663,7 +2672,7 @@ ID2D1Bitmap* PopupWindow::LoadImagePreviewBitmap(const std::filesystem::path& pa
         const int src_y = top_down ? sampled_y : height - 1 - sampled_y;
         file.seekg(static_cast<std::streamoff>(pixel_offset + row_stride * static_cast<size_t>(src_y)));
         file.read(reinterpret_cast<char*>(scanline.data()),static_cast<std::streamsize>(scanline.size()));
-        if(!file){image_preview_cache_[key]=nullptr;return nullptr;}
+        if(!file){return nullptr;}
         const auto* src = scanline.data();
         auto* dst = pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(target.cx);
         for (int x = 0; x < target.cx; ++x) {
@@ -2680,9 +2689,6 @@ ID2D1Bitmap* PopupWindow::LoadImagePreviewBitmap(const std::filesystem::path& pa
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
     render_target_->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(target.cx), static_cast<UINT32>(target.cy)),
                                  pixels.data(), static_cast<UINT32>(target.cx * sizeof(uint32_t)), props, &bitmap);
-    // Sixteen entries cover the visible rows even at the largest supported height.
-    while(image_preview_cache_.size()>=16){auto it=image_preview_cache_.begin();ReleasePtr(it->second);image_preview_cache_.erase(it);}
-    image_preview_cache_[key] = bitmap;
     return bitmap;
 }
 
@@ -3029,9 +3035,8 @@ void PopupWindow::Paint() {
     const auto palette = ResolvePopupThemePalette(theme_mode_, IsSystemDarkTheme());
     const float surface_width = static_cast<float>(popup_logical_width_);
     const float surface_height = static_cast<float>(popup_logical_height_);
-    // Ink Ledger 内容边线：左 18 / 右 10（页眉、搜索、标签栏同宽）。
+    // Ink Ledger 内容边线：左 18（页眉、搜索、标签栏同宽）。
     const float content_left = 18.0f;
-    const float content_right = surface_width - 10.0f;
     const auto motionProgressFor = [&](PopupMotionTarget target) {
         if (motion_target_ != target) {
             return 1.0f;
@@ -3275,6 +3280,11 @@ void PopupWindow::Paint() {
         brush->SetColor(D2D1::ColorF(palette.text, 0.92f));
         render_target_->DrawLine(D2D1::Point2F(search_layout.box.left, search_line_y),
                                  D2D1::Point2F(line_right, search_line_y), brush, 1.5f);
+    } else if (search_hovered) {
+        // Hover feedback: the same hairline, inked a little darker, before focus animates in.
+        brush->SetColor(D2D1::ColorF(palette.text, 0.30f));
+        render_target_->DrawLine(D2D1::Point2F(search_layout.box.left, search_line_y),
+                                 D2D1::Point2F(search_layout.box.right, search_line_y), brush, 1.0f);
     }
     const float search_icon_x = search_layout.icon.left + search_layout.icon.Width() * 0.5f;
     const float search_icon_y = (search_layout.icon.top + search_layout.icon.bottom) * 0.5f;
@@ -3501,6 +3511,8 @@ void PopupWindow::Paint() {
     // 所以 sect 的 --i = 已渲染行数，行 k 的 --i = k + 1。
     const double entrance_elapsed_ms =
         rows_entering_ ? static_cast<double>(GetTickCount64()) - rows_entrance_start_ms_ : 1.0e9;
+    // Rows never overlap in the layer stack. Reuse one row-sized surface for the frame.
+    ID2D1Layer* row_layer = nullptr;
     const auto entrance_index_for_item = [](int item_index) { return std::min(item_index + 1, 9); };
     for (int item_index = first_visible_index; item_index < static_cast<int>(items_.size()); ++item_index) {
         const float row_top = PopupListTop() + ItemRowTop(item_index) - scroll_offset_;
@@ -3573,10 +3585,13 @@ void PopupWindow::Paint() {
         render_target_->SetTransform(D2D1::Matrix3x2F::Scale(press_scale, press_scale,
             D2D1::Point2F(surface_width / 2, row_top + ItemScrollHeight(item_index) / 2)) *
             D2D1::Matrix3x2F::Translation(row_dx, row_dy) * row_transform);
-        ID2D1Layer* row_layer = nullptr;
-        const bool row_layer_active = row_opacity < 0.999f && SUCCEEDED(render_target_->CreateLayer(nullptr, &row_layer));
-        if (row_layer_active) render_target_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr,
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(), row_opacity), row_layer);
+        const bool row_layer_active = row_opacity < 0.999f &&
+            (row_layer || SUCCEEDED(render_target_->CreateLayer(nullptr, &row_layer)));
+        if (row_layer_active) {
+            const auto bounds = Rect(0, row_top - 2, surface_width, row_top + ItemScrollHeight(item_index) + 2);
+            render_target_->PushLayer(D2D1::LayerParameters(bounds, nullptr,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(), row_opacity), row_layer);
+        }
         auto card = BuildPopupCardLayout(multi_select_ || multi_motion_active, row_top);
         if (multi_motion_active) {
             const auto single_card = BuildPopupCardLayout(false, row_top);
@@ -3849,7 +3864,7 @@ void PopupWindow::Paint() {
                 render_target_->DrawRoundedRectangle(RoundRect(image_rect, 7), brush, 1.0f);
                 ID2D1Bitmap* bitmap = nullptr;
                 if (image_item) {
-                    bitmap = load_preview ? LoadImagePreviewBitmap(path) : CachedImagePreviewBitmap(path);
+                    bitmap = DetailPreview(path, load_preview);
                 } else {
                     bitmap = load_preview ? LoadImageFilePreviewBitmap(item.files.front())
                                           : CachedImagePreviewBitmap(item.files.front());
@@ -3888,9 +3903,9 @@ void PopupWindow::Paint() {
         }
         render_target_->PopAxisAlignedClip();
         if (row_layer_active) render_target_->PopLayer();
-        ReleasePtr(row_layer);
         render_target_->SetTransform(row_transform);
     }
+    ReleasePtr(row_layer);
 
     // ---------- A8 空状态 ----------
     if (items_.empty()) {
@@ -4195,13 +4210,13 @@ void PopupWindow::Paint() {
             drawText(L"重置", button_format_, filter.reset,
                      reset_hover > 0.0f ? palette.danger : palette.text_tertiary, 0.94f);
         }
-        const float close_hover = filterHover(PopupFilterTarget::Close);
-        if (close_hover > 0.0f) {
-            brush->SetColor(D2D1::ColorF(palette.danger, 0.12f * close_hover));
+        const float filter_close_hover = filterHover(PopupFilterTarget::Close);
+        if (filter_close_hover > 0.0f) {
+            brush->SetColor(D2D1::ColorF(palette.danger, 0.12f * filter_close_hover));
             render_target_->FillRoundedRectangle(RoundRect(filter.close, 5), brush);
         }
-        brush->SetColor(D2D1::ColorF(close_hover > 0.0f ? palette.danger : palette.text_tertiary,
-                                     close_hover > 0.0f ? 0.94f : 0.80f));
+        brush->SetColor(D2D1::ColorF(filter_close_hover > 0.0f ? palette.danger : palette.text_tertiary,
+                                     filter_close_hover > 0.0f ? 0.94f : 0.80f));
         {
             const float cx = (filter.close.left + filter.close.right) * 0.5f;
             const float cy = (filter.close.top + filter.close.bottom) * 0.5f;
@@ -4453,8 +4468,11 @@ void PopupWindow::Paint() {
             drawText(labels[row],button_format_,{rect.left+29,rect.top,rect.right-16,rect.bottom},color,enabled?1.0f:0.35f);
             if (row == 3) {
                 brush->SetColor(D2D1::ColorF(color));
-                render_target_->DrawLine(D2D1::Point2F(rect.right-12,rect.top+11),D2D1::Point2F(rect.right-8,rect.top+15),brush,1.2f);
-                render_target_->DrawLine(D2D1::Point2F(rect.right-8,rect.top+15),D2D1::Point2F(rect.right-12,rect.top+19),brush,1.2f);
+                const bool left = ContextPanelRect(true).right < panel.left;
+                const float tail = rect.right - (left ? 8 : 12);
+                const float tip = rect.right - (left ? 12 : 8);
+                render_target_->DrawLine(D2D1::Point2F(tail, rect.top+11), D2D1::Point2F(tip, rect.top+15), brush, 1.2f);
+                render_target_->DrawLine(D2D1::Point2F(tip, rect.top+15), D2D1::Point2F(tail, rect.top+19), brush, 1.2f);
             }
             if (row==3 || row==5) hairline(panel.left+11,rect.bottom+4,panel.right-11);
         }
@@ -4890,10 +4908,9 @@ void PopupWindow::ShowContextMenu(POINT point, int item_index) {
     context_item_id_ = items_[item_index].id;
     ActivatePopupWindow(hwnd_);
     context_origin_ = ClientPointToDips(point);
-    context_origin_.x = std::clamp(context_origin_.x, 8L, static_cast<LONG>(popup_logical_width_ - 176));
-    context_origin_.y = std::clamp(context_origin_.y, 8L, static_cast<LONG>(popup_logical_height_ - 248));
     context_menu_open_ = true;
     closing_context_menu_ = context_submenu_open_ = false;
+    submenu_aim_ = {};
     context_hover_row_ = context_submenu_hover_row_ = -1;
     context_submenu_scroll_ = 0.0f;
     context_motion_start_ms_ = static_cast<double>(GetTickCount64());
@@ -4906,17 +4923,9 @@ void PopupWindow::ShowContextMenu(POINT point, int item_index) {
 }
 
 UiRect PopupWindow::ContextPanelRect(bool submenu) const {
-    float x = static_cast<float>(context_origin_.x), y = static_cast<float>(context_origin_.y);
-    float width = 168.0f, height = 238.0f;
-    if (submenu) {
-        width = 150.0f;
-        height = 49.0f + 30.0f * static_cast<float>(favorite_groups_.size());
-        height = std::min(height, static_cast<float>(popup_logical_height_ - 16));
-        x = x + 172.0f + width > popup_logical_width_ ? x - 152.0f : x + 172.0f;
-        x = std::max(4.0f, x);
-        y = std::clamp(y + 90.0f, 8.0f, static_cast<float>(popup_logical_height_) - height - 8.0f);
-    }
-    return {x, y, x + width, y + height};
+    const auto panels = LayoutContextMenu(context_origin_, popup_logical_width_, popup_logical_height_,
+                                          favorite_groups_.size());
+    return submenu ? panels.child : panels.parent;
 }
 
 UiRect PopupWindow::ContextRowRect(int row, bool submenu) const {
@@ -4944,6 +4953,32 @@ bool PopupWindow::ContextRowEnabled(int row) const {
     auto found = std::find_if(items_.begin(), items_.end(), [&](const auto& i) {return i.id == *context_item_id_;});
     if (found == items_.end()) return false;
     return row == 4 ? found != items_.begin() : std::next(found) != items_.end();
+}
+
+void PopupWindow::UpdateContextHover(POINT point) {
+    constexpr int group_row = 3;
+    const auto child = ContextPanelRect(true);
+    const bool inside_child = context_submenu_open_ && Contains(child, point);
+    const int row = inside_child ? -1 : HitTestContextMenu(point);
+    const int subrow = inside_child ? HitTestContextMenu(point, true) : -1;
+    const bool was_open = context_submenu_open_;
+    if (inside_child) {
+        // The entire panel, including dividers and padding, owns the pointer.
+        submenu_aim_ = {};
+    } else if (row == group_row) {
+        context_submenu_open_ = true;
+        submenu_aim_.Start(point);
+    } else if (was_open && !submenu_aim_.Protect(point, child, GetTickCount64())) {
+        submenu_aim_ = {};
+        if (row >= 0) context_submenu_open_ = false;
+    }
+    const int highlight = context_submenu_open_ ? group_row : row;
+    if (highlight != context_hover_row_ || subrow != context_submenu_hover_row_ ||
+        was_open != context_submenu_open_) {
+        context_hover_row_ = highlight;
+        context_submenu_hover_row_ = subrow;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void PopupWindow::CloseContextMenu() {
@@ -5163,6 +5198,9 @@ LRESULT PopupWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         if (wparam == kOutsideClickTimer) {
+            if (context_menu_open_ && context_submenu_open_ && submenu_aim_.Expired(GetTickCount64())) {
+                UpdateContextHover(hover_point_);
+            }
             // 弹窗是 WS_EX_NOACTIVATE：点击别的窗口时它收不到 WM_ACTIVATE / WM_ACTIVATEAPP，
             // 所以「点到外面就收起」只能靠这里轮询。两条判据都要有：
             //   1) 左键在弹窗矩形之外被按下（普通程序、桌面、任务栏都能覆盖）
@@ -5293,15 +5331,9 @@ LRESULT PopupWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_MOUSEMOVE: {
         POINT point = ClientPointToDips(POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
         if (context_menu_open_) {
-            const int subrow = context_submenu_open_ ? HitTestContextMenu(point, true) : -1;
-            const int row = subrow >= 0 ? -1 : HitTestContextMenu(point);
-            if (row == 3) context_submenu_open_ = true;
-            else if (row >= 0) context_submenu_open_ = false;
-            context_hover_row_ = row;
-            context_submenu_hover_row_ = subrow;
             hover_point_ = point;
-            SetCursor(LoadCursorW(nullptr, subrow >= 0 || ContextRowEnabled(row) ? IDC_HAND : IDC_ARROW));
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            UpdateContextHover(point);
+            ApplyCursorForPoint(point);
             return 0;
         }
         if (moving_window_ || resizing_window_) {
@@ -5414,6 +5446,7 @@ LRESULT PopupWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         tracking_mouse_ = false;
+        submenu_aim_ = {};
         hover_action_ = UiAction::None;
         hover_filter_target_ = PopupFilterTarget::None;
         hover_delete_confirm_target_ = PopupFavoriteGroupDeleteConfirmTarget::None;
@@ -5488,6 +5521,7 @@ LRESULT PopupWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_KEYDOWN:
         if (context_menu_open_) {
+            submenu_aim_ = {};
             if (wparam == VK_ESCAPE) CloseContextMenu();
             else if (wparam == VK_DOWN || wparam == VK_UP) {
                 auto& row = context_submenu_open_ ? context_submenu_hover_row_ : context_hover_row_;
@@ -5579,6 +5613,7 @@ LRESULT PopupWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 if (row >= 0) ExecuteContextCommand(row, true);
             } else if (Contains(ContextPanelRect(), point)) {
                 const int row = HitTestContextMenu(point);
+                if (row == 3) submenu_aim_.Start(point);
                 if (row >= 0) ExecuteContextCommand(row);
             } else CloseContextMenu();
             return 0;

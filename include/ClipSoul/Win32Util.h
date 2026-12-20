@@ -21,6 +21,10 @@ bool IsSystemDarkTheme();
 void InvalidateSystemDarkTheme();
 bool SetStartWithWindows(bool enabled);
 bool GetStartWithWindows();
+// Builds the schtasks /Create command line used for elevated autostart. Exposed so the nested
+// quoting of the /TR value can be unit tested: a missing escape silently breaks autostart for any
+// executable path that contains spaces.
+std::wstring BuildStartupTaskCommandLine(const std::wstring& executable_path);
 std::wstring KindLabel(int kind);
 
 // Relaunches this executable through the "runas" verb. Returns false when the user declines UAC.

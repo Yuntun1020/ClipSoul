@@ -5,13 +5,19 @@
 #include "ClipSoul/PasteModel.h"
 #include "ClipSoul/TextUtil.h"
 
+#include <filesystem>
 #include <fstream>
 #include <shlobj_core.h>
 #include <shellapi.h>
+#include <system_error>
 #include <vector>
 
 namespace ClipSoul {
 namespace {
+
+// Upper bound for a cached image payload. Anything larger is a corrupt or hostile cache file, and
+// reading it would only throw bad_alloc on the UI thread.
+constexpr size_t kMaxPayloadBytes = 256u * 1024u * 1024u;
 
 HGLOBAL AllocMoveableBytes(const void* data, size_t size) {
     HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -134,9 +140,16 @@ bool PasteController::RestoreMultipleToClipboard(const std::vector<HistoryItem>&
     return ok;
 }
 
-void PasteController::SendPaste(HWND target, PasteShortcutOptions options) const {
+bool PasteController::SendPaste(HWND target) const {
+    if (!target || !IsWindow(target)) return false;
     if (ShouldActivatePasteTarget(target, GetForegroundWindow())) {
         SetForegroundWindow(target);
+    }
+    // SetForegroundWindow commonly fails because of the foreground lock. Injecting Ctrl+V anyway
+    // would paste into whatever window happens to be in front, so check where the input will land
+    // before sending anything.
+    if (GetForegroundWindow() != target) {
+        return false;
     }
     std::vector<INPUT> inputs;
     inputs.reserve(16);
@@ -145,32 +158,42 @@ void PasteController::SendPaste(HWND target, PasteShortcutOptions options) const
         input.type = INPUT_KEYBOARD;
         input.ki.wVk = vk;
         input.ki.dwFlags = flags;
+        if (vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN)
+            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
         input.ki.dwExtraInfo = kClipSoulInjectedInputExtraInfo;
         inputs.push_back(input);
     };
 
-    constexpr WORD kModifiers[] = {VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN};
-    std::vector<WORD> physically_down;
-    physically_down.reserve(std::size(kModifiers));
-    for (const WORD vk : kModifiers) {
-        const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-        if (down) {
-            physically_down.push_back(vk);
-        }
-        if (ShouldReleaseModifierForPaste(vk, down)) {
+    // Keep a held Ctrl untouched. Restore the exact side of each released key.
+    const bool ctrl_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    constexpr WORD modifiers[] = {VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN};
+    for (const WORD vk : modifiers) {
+        if (ShouldReleaseModifierForPaste(vk, (GetAsyncKeyState(vk) & 0x8000) != 0)) {
             add_key(vk, KEYEVENTF_KEYUP);
         }
     }
-    add_key(VK_CONTROL);
+    const size_t released = inputs.size();
+    if (!ctrl_down) add_key(VK_CONTROL);
     add_key('V');
     add_key('V', KEYEVENTF_KEYUP);
-    add_key(VK_CONTROL, KEYEVENTF_KEYUP);
-    for (const WORD vk : physically_down) {
-        if (ShouldRestoreModifierForPaste(vk, true, options)) {
-            add_key(vk);
-        }
+    if (!ctrl_down) add_key(VK_CONTROL, KEYEVENTF_KEYUP);
+    const size_t restore_start = inputs.size();
+    for (size_t i = 0; i < released; ++i) {
+        add_key(inputs[i].ki.wVk);
     }
-    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+
+    const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    if (sent == inputs.size()) return true;
+    if (!sent) return false;
+    // Only undo keys actually changed by a partially delivered batch.
+    const size_t v_down = released + (ctrl_down ? 0 : 1);
+    if (sent == v_down + 1) SendInput(1, &inputs[v_down + 1], sizeof(INPUT));
+    if (!ctrl_down && sent > released && sent < restore_start)
+        SendInput(1, &inputs[restore_start - 1], sizeof(INPUT));
+    for (size_t i = 0; i < released && i < sent; ++i) {
+        if (restore_start + i >= sent) SendInput(1, &inputs[restore_start + i], sizeof(INPUT));
+    }
+    return false;
 }
 
 bool PasteController::SetText(const HistoryItem& item) const {
@@ -208,11 +231,23 @@ bool PasteController::SetFiles(const HistoryItem& item) const {
 }
 
 bool PasteController::SetFiles(const std::vector<std::wstring>& files) const {
+    if (files.empty()) {
+        return false;
+    }
     size_t path_chars = 1;
     for (const auto& file : files) {
+        // Guard the running total: DROPFILES offsets are 32-bit and the allocation is bounded by
+        // what the clipboard can realistically carry.
+        if (file.size() > kMaxPayloadBytes / sizeof(wchar_t) ||
+            path_chars > kMaxPayloadBytes / sizeof(wchar_t) - file.size() - 1) {
+            return false;
+        }
         path_chars += file.size() + 1;
     }
     const size_t bytes = sizeof(DROPFILES) + path_chars * sizeof(wchar_t);
+    if (bytes > kMaxPayloadBytes) {
+        return false;
+    }
     HGLOBAL handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
     if (!handle) {
         return false;
@@ -248,8 +283,13 @@ bool PasteController::SetImage(const HistoryItem& item) const {
     if (!file) {
         return false;
     }
-    const auto size = static_cast<size_t>(file.tellg());
-    if (size < sizeof(BITMAPINFOHEADER)) {
+    const auto end = file.tellg();
+    // tellg() reports -1 on failure; casting that to size_t would ask for ~18 EB of memory.
+    if (end <= 0) {
+        return false;
+    }
+    const auto size = static_cast<size_t>(end);
+    if (size < sizeof(BITMAPINFOHEADER) || size > kMaxPayloadBytes) {
         return false;
     }
     file.seekg(0);
@@ -262,6 +302,11 @@ bool PasteController::SetImage(const HistoryItem& item) const {
     // Cached payloads may be either CF_DIB or CF_DIBV5 data; restore them in their original format
     // so the header (and alpha / color masks) is interpreted correctly by the receiving app.
     const auto* header = reinterpret_cast<const BITMAPINFOHEADER*>(bytes.data());
+    // Validate the header before trusting biSize: a truncated or corrupt cache file would otherwise
+    // put garbage on the clipboard under a format that claims a valid DIB.
+    if (header->biSize < sizeof(BITMAPINFOHEADER) || header->biSize > bytes.size()) {
+        return false;
+    }
     const UINT format = header->biSize >= sizeof(BITMAPV5HEADER) ? CF_DIBV5 : CF_DIB;
 
     HGLOBAL handle = AllocMoveableBytes(bytes.data(), bytes.size());

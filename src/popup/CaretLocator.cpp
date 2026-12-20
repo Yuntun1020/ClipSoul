@@ -91,7 +91,9 @@ bool TryGetMsaaCaretAnchorFromWindow(HWND hwnd, RECT& avoid, TextAvoidSource& so
         return false;
     }
     IAccessible* accessible = nullptr;
-    if (FAILED(AccessibleObjectFromWindow(hwnd, OBJID_CARET, IID_IAccessible,
+    // OBJID_CARET is a negative LONG constant; the API takes a DWORD. Cast explicitly so the
+    // signed/unsigned conversion is intentional rather than an implicit narrowing warning.
+    if (FAILED(AccessibleObjectFromWindow(hwnd, static_cast<DWORD>(OBJID_CARET), IID_IAccessible,
                                           reinterpret_cast<void**>(&accessible))) ||
         !accessible) {
         return false;

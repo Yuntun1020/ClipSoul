@@ -69,6 +69,59 @@ int WeekdaySundayFirst(int year, int month, int day) {
 }
 } // namespace
 
+ContextMenuLayout LayoutContextMenu(POINT origin, int width, int height, size_t groups) {
+    constexpr float margin = 8, gap = 6;
+    const float available = width - 2 * margin - gap;
+    const float shrink = std::max(0.0f, (168 + 150 - available) / 2);
+    const float parent_width = 168 - shrink;
+    const float child_width = 150 - shrink;
+    // Reserve the child before opening the parent so hovering never moves either target.
+    const float right_limit = width - margin - parent_width - gap - child_width;
+    const float left_limit = margin + child_width + gap;
+    const float x = static_cast<float>(origin.x);
+    const bool opens_left = x > right_limit && x - right_limit > left_limit - x;
+    const float px = opens_left ? std::clamp(x, left_limit, width - margin - parent_width)
+                                : std::clamp(x, margin, right_limit);
+    const float cx = opens_left ? px - gap - child_width : px + parent_width + gap;
+    const float py = std::clamp(static_cast<float>(origin.y), margin, height - margin - 238);
+    const float child_height = std::min(49 + 30.0f * groups, height - 2 * margin);
+    const float cy = std::clamp(py + 90, margin, height - margin - child_height);
+    return {{px, py, px + parent_width, py + 238}, {cx, cy, cx + child_width, cy + child_height}};
+}
+
+void SubmenuAim::Start(POINT point) {
+    origin_ = point;
+    best_progress_ = 0;
+    deadline_ = 0;
+}
+
+bool SubmenuAim::Expired(uint64_t now) const {
+    return deadline_ && now >= deadline_;
+}
+
+bool SubmenuAim::Protect(POINT point, const UiRect& child, uint64_t now) {
+    if (!origin_ || Expired(now)) return false;
+    const POINT start = *origin_;
+    const bool left = child.right <= start.x;
+    const float span = left ? start.x - child.right : child.left - start.x;
+    const float progress = static_cast<float>(left ? start.x - point.x : point.x - start.x);
+    if (span <= 0 || progress <= 0 || progress > span || progress + 5 < best_progress_) return false;
+
+    // Interpolate the two rays to the child's near corners. Allow small vertical
+    // deviations near the origin and a wider margin near the panel edge.
+    const float t = progress / span;
+    const float margin = 10.0f + 8.0f * t;
+    if (point.y < start.y + (child.top - start.y) * t - margin ||
+        point.y > start.y + (child.bottom - start.y) * t + margin) return false;
+
+    // Stationary mouse messages and jitter must not extend the grace period.
+    if (progress > best_progress_) {
+        best_progress_ = progress;
+        deadline_ = now + 300;
+    }
+    return true;
+}
+
 const PopupMetricsData& PopupMetrics() {
     return kMetrics;
 }
@@ -978,19 +1031,8 @@ bool PopupShouldAnimateHoverWhileResizing(bool resizing_window) {
 }
 
 bool PopupShouldActivateWhenShown(bool keyboard_invocation) {
-    // 键盘呼出也必须激活。原因：弹窗一旦是 WS_EX_NOACTIVATE，就永远收不到
-    // WM_ACTIVATE(WA_INACTIVE)，「点外面自动收起」只能靠轮询鼠标状态；
-    // 而当前台是提权窗口（任务管理器等）时，UIPI 让普通权限进程读不到鼠标按键，
-    // 轮询彻底失效。激活弹窗后，点到任何窗口都会收到失活通知 —— 那是窗口管理器
-    // 事件，跨权限等级一样可靠。
-    // 粘贴目标早已记在 paste_target_ 里，SendPaste 会先 SetForegroundWindow，
-    // 所以抢焦点不影响「粘贴回原窗口」。
-    (void)keyboard_invocation;
-    return true;
-}
-
-bool PopupShouldActivateForShellSurface(bool shell_surface) {
-    return shell_surface;
+    // 热键呼出时保留原输入框的焦点和选区，托盘打开时允许直接搜索。
+    return !keyboard_invocation;
 }
 
 bool PopupTargetLooksLikeGame(std::wstring_view class_name, std::wstring_view process_name) {
@@ -1029,8 +1071,8 @@ bool PopupShouldActivateForGameTarget(bool target_is_game, bool target_is_fullsc
     return !target_is_game && !target_is_fullscreen;
 }
 
-bool PopupShowShouldActivate(bool keyboard_invocation, bool shell_surface) {
-    return PopupShouldActivateForShellSurface(shell_surface) || PopupShouldActivateWhenShown(keyboard_invocation);
+bool PopupShowShouldActivate(bool keyboard_invocation, bool /*shell_surface*/) {
+    return PopupShouldActivateWhenShown(keyboard_invocation);
 }
 
 bool PopupSetWindowPosShouldUseNoActivate(bool activate_window) {
@@ -1137,7 +1179,8 @@ bool PopupShouldFlushPaintDuringLiveResize(bool resizing_window, bool rect_chang
 }
 
 unsigned PopupImageFilePreviewDecodePixelLimit() {
-    return 160;
+    // The 34 DIP list tile displays at most 28 DIP of image after padding.
+    return 96;
 }
 
 unsigned PopupImagePreviewDecodePixelLimit() {
@@ -1165,7 +1208,10 @@ float PopupSearchFocusProgress(bool focused, bool hovered, float hover_progress)
 }
 
 float ClampPopupSearchCaretX(const PopupSearchLayout& layout, float measured_text_width) {
-    return std::clamp(layout.text.left + measured_text_width, layout.text.left, layout.text.right - 2.0f);
+    // std::clamp requires lo <= hi; a layout narrower than its own paddings (tests call this with
+    // width 1) would invert the bounds and trip the debug-STL assertion.
+    const float right_limit = std::max(layout.text.left, layout.text.right - 2.0f);
+    return std::clamp(layout.text.left + measured_text_width, layout.text.left, right_limit);
 }
 
 
@@ -1937,7 +1983,7 @@ bool PopupTargetCanUseConsoleAnchor(std::wstring_view class_name) {
 }
 
 POINT PopupWindowRectFallback(RECT target, SIZE size, RECT work, unsigned dpi) {
-    const int gap = ScalePopupMetricForDpi(10, dpi);
+    // ClampPopupToWorkArea already offsets the anchor by the design's 10dp gap.
     POINT anchor{target.right, target.top};
     POINT position = ClampPopupToWorkArea(anchor, size, work, dpi);
     if (position.x + size.cx <= target.left || position.x >= target.right ||

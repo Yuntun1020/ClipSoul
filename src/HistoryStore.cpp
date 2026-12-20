@@ -5,6 +5,7 @@
 #include <winsqlite/winsqlite3.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cwctype>
 #include <filesystem>
@@ -120,6 +121,23 @@ void BindText(sqlite3_stmt* stmt, int index, const std::string& value) {
     sqlite3_bind_text(stmt, index, value.c_str(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
 }
 
+// Settings are user-editable rows in a local database: a corrupted or hand-edited value must fall
+// back to the default instead of throwing out of LoadSettings() and aborting startup.
+template <typename T>
+std::optional<T> ParseSettingNumber(const std::string& value) {
+    if (value.empty() || value.size() > 20) {
+        return std::nullopt;
+    }
+    T parsed{};
+    const char* begin = value.data();
+    const char* end = begin + value.size();
+    const auto [ptr, error] = std::from_chars(begin, end, parsed);
+    if (error != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
 void BindOptionalInt64(sqlite3_stmt* stmt, int index, std::optional<int64_t> value) {
     if (value) {
         sqlite3_bind_int64(stmt, index, *value);
@@ -137,11 +155,17 @@ std::vector<std::wstring> CollectPayloadPaths(sqlite3* db, const char* sql, Bind
     std::vector<std::wstring> paths;
     Statement stmt(db, sql);
     bind(stmt.get());
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+    int step = SQLITE_ROW;
+    while ((step = sqlite3_step(stmt.get())) == SQLITE_ROW) {
         auto path = DbText(stmt.get(), 0);
         if (!path.empty()) {
             paths.push_back(std::move(path));
         }
+    }
+    if (step != SQLITE_DONE) {
+        // A failed scan can silently miss rows. Reporting an empty list is safer than letting the
+        // caller treat the partial result as the complete set of removable payload files.
+        return {};
     }
     return paths;
 }
@@ -159,8 +183,14 @@ void RemoveUnreferencedPayloads(sqlite3* db, const std::vector<std::wstring>& pa
         sqlite3_reset(stmt.get());
         sqlite3_clear_bindings(stmt.get());
         BindText(stmt.get(), 1, path);
-        if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        const int step = sqlite3_step(stmt.get());
+        if (step == SQLITE_ROW) {
             continue; // still referenced (favorite, or the re-inserted duplicate)
+        }
+        if (step != SQLITE_DONE) {
+            // The reference check itself failed, so we cannot prove the file is unreferenced.
+            // Deleting it here would corrupt a history row that still points at it: keep the file.
+            continue;
         }
         std::error_code ec;
         std::filesystem::remove(std::filesystem::path(path), ec);
@@ -318,7 +348,8 @@ struct HistoryStore::Impl {
 
     ~Impl() {
         if (db) {
-            sqlite3_close(db);
+            // close_v2 never fails with SQLITE_BUSY: it defers teardown until statements finish.
+            sqlite3_close_v2(db);
         }
     }
 };
@@ -331,15 +362,23 @@ HistoryStore::~HistoryStore() {
 
 void HistoryStore::Open(const std::filesystem::path& database_path) {
     if (impl_->db) {
-        sqlite3_close(impl_->db);
+        sqlite3_close_v2(impl_->db);
         impl_->db = nullptr;
     }
 
     std::filesystem::create_directories(database_path.parent_path());
     const std::string utf8_path = WideToUtf8(database_path.wstring());
-    if (sqlite3_open_v2(utf8_path.c_str(), &impl_->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
-        ThrowSqlite(impl_->db, "sqlite open failed");
+    sqlite3* db = nullptr;
+    if (sqlite3_open_v2(utf8_path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+        // A failed open still hands back a handle. Close it before throwing, otherwise IsOpen()
+        // would keep reporting a usable database and the handle would leak.
+        std::string message = db ? sqlite3_errmsg(db) : "no database";
+        if (db) {
+            sqlite3_close_v2(db);
+        }
+        throw std::runtime_error("sqlite open failed: " + message);
     }
+    impl_->db = db;
     impl_->path = database_path;
     impl_->sort_order_high_water = 0;
 
@@ -421,21 +460,27 @@ AppSettings HistoryStore::LoadSettings() const {
         const auto key = DbUtf8(stmt.get(), 0);
         const auto value = DbUtf8(stmt.get(), 1);
         if (key == "history_limit") {
-            settings.history_limit = std::max(1, std::stoi(value));
+            if (const auto parsed = ParseSettingNumber<int>(value)) {
+                settings.history_limit = std::max(1, *parsed);
+            }
         } else if (key == "paused") {
             settings.paused = value == "1";
         } else if (key == "start_with_windows") {
             settings.start_with_windows = value == "1";
         } else if (key == "hotkey_modifiers") {
-            settings.hotkey_modifiers = static_cast<unsigned>(std::stoul(value));
+            if (const auto parsed = ParseSettingNumber<unsigned>(value)) settings.hotkey_modifiers = *parsed;
         } else if (key == "hotkey_vk") {
-            settings.hotkey_vk = static_cast<unsigned>(std::stoul(value));
+            if (const auto parsed = ParseSettingNumber<unsigned>(value)) settings.hotkey_vk = *parsed;
         } else if (key == "continuous_paste_hotkey_modifiers") {
-            settings.continuous_paste_hotkey_modifiers = static_cast<unsigned>(std::stoul(value));
+            if (const auto parsed = ParseSettingNumber<unsigned>(value)) {
+                settings.continuous_paste_hotkey_modifiers = *parsed;
+            }
         } else if (key == "continuous_paste_hotkey_vk") {
-            settings.continuous_paste_hotkey_vk = static_cast<unsigned>(std::stoul(value));
+            if (const auto parsed = ParseSettingNumber<unsigned>(value)) {
+                settings.continuous_paste_hotkey_vk = *parsed;
+            }
         } else if (key == "theme_mode") {
-            settings.theme_mode = std::clamp(std::stoi(value), 0, 2);
+            if (const auto parsed = ParseSettingNumber<int>(value)) settings.theme_mode = std::clamp(*parsed, 0, 2);
         } else if (key == "popup_resizable") {
             settings.popup_resizable = value == "1";
         }
@@ -582,8 +627,14 @@ bool HistoryStore::Add(const CapturedContent& content) {
         throw;
     }
 
-    EnforceLimit();
-    RemoveUnreferencedPayloads(impl_->db, replaced_payloads);
+    // The row is already committed at this point. A failed trim or cleanup must not be reported as a
+    // failed capture: the caller would log "capture failed" (and may re-capture) while the item is
+    // actually in the history. The next capture or settings save retries the trim.
+    try {
+        EnforceLimit();
+        RemoveUnreferencedPayloads(impl_->db, replaced_payloads);
+    } catch (...) {
+    }
     return true;
 }
 
@@ -692,19 +743,24 @@ std::vector<HistoryItem> HistoryStore::Recent(int limit, std::wstring_view query
     return Query(history_query);
 }
 
-std::vector<HistoryItem> HistoryStore::Query(const HistoryQuery& query) const {
-    if (!impl_->db) {
-        throw std::runtime_error("database is not open");
-    }
+namespace {
 
+// Shared by Query() and Count() so the two can never disagree about what counts as a match.
+// The SQL only narrows the candidate rows; the actual search semantics (whitespace-insensitive,
+// case-insensitive substring plus fuzzy subsequence) live in HistoryItemMatchesSearch().
+std::vector<HistoryItem> RunHistoryQuery(sqlite3* db, const HistoryQuery& query, int limit, int* count = nullptr) {
     std::ostringstream sql;
     // html（CF_HTML 原文）可能有几十 KB~MB，列表只需要预览和元信息；它只在真正粘贴单条时用，
     // 由 Get(id) 单独读出。列表查询因此不再把每行的 html 都复制进内存。
-    sql << "SELECT id, kind, created_at, text, files, payload_path, preview, search_text, content_hash, "
-           "is_pinned, is_favorite, is_phrase, favorite_group_id, note FROM history_items WHERE 1=1";
-
     const auto normalized_query = NormalizeSearchNeedle(query.text);
     const bool has_query = !normalized_query.empty();
+    if (count && !has_query) {
+        sql << "SELECT COUNT(*)";
+    } else {
+        sql << "SELECT id, kind, created_at, text, files, payload_path, preview, search_text, content_hash, "
+               "is_pinned, is_favorite, is_phrase, favorite_group_id, note";
+    }
+    sql << " FROM history_items WHERE 1=1";
     if (!query.kinds.empty()) {
         sql << " AND kind IN (";
         for (size_t i = 0; i < query.kinds.size(); ++i) {
@@ -728,13 +784,13 @@ std::vector<HistoryItem> HistoryStore::Query(const HistoryQuery& query) const {
         sql << " AND is_phrase = 0";
         if (!query.include_favorites) sql << " AND is_favorite = 0";
     }
-    sql << " ORDER BY is_pinned DESC, sort_order DESC, id DESC";
-    if (!has_query) {
+    if (!count) sql << " ORDER BY is_pinned DESC, sort_order DESC, id DESC";
+    if (!count && !has_query) {
         sql << " LIMIT ?";
     }
     sql << ";";
 
-    Statement stmt(impl_->db, sql.str().c_str());
+    Statement stmt(db, sql.str().c_str());
     int bind_index = 1;
     for (const auto kind : query.kinds) {
         sqlite3_bind_int(stmt.get(), bind_index++, static_cast<int>(kind));
@@ -748,7 +804,10 @@ std::vector<HistoryItem> HistoryStore::Query(const HistoryQuery& query) const {
     if (query.favorites_only && query.favorite_group_id) {
         sqlite3_bind_int64(stmt.get(), bind_index++, *query.favorite_group_id);
     }
-    const int limit = std::max(1, query.limit);
+    if (count && !has_query) {
+        if (sqlite3_step(stmt.get()) == SQLITE_ROW) *count = sqlite3_column_int(stmt.get(), 0);
+        return {};
+    }
     if (!has_query) {
         sqlite3_bind_int(stmt.get(), bind_index, limit);
     }
@@ -775,50 +834,36 @@ std::vector<HistoryItem> HistoryStore::Query(const HistoryQuery& query) const {
         if (has_query && !HistoryItemMatchesSearch(item, normalized_query)) {
             continue;
         }
+        if (count) {
+            ++*count;
+            continue;
+        }
         items.push_back(std::move(item));
-        if (has_query && static_cast<int>(items.size()) >= limit) {
+        if (static_cast<int>(items.size()) >= limit) {
             break;
         }
     }
     return items;
 }
 
+} // namespace
+
+std::vector<HistoryItem> HistoryStore::Query(const HistoryQuery& query) const {
+    if (!impl_->db) {
+        throw std::runtime_error("database is not open");
+    }
+    return RunHistoryQuery(impl_->db, query, std::max(1, query.limit));
+}
+
 int HistoryStore::Count(const HistoryQuery& query) const {
-    if (!impl_->db) throw std::runtime_error("database is not open");
-    std::ostringstream sql;
-    sql << "SELECT COUNT(*) FROM history_items WHERE 1=1";
-    const auto needle=NormalizeSearchNeedle(query.text);
-    const bool has_query=!needle.empty();
-    if(!query.kinds.empty()) {
-        sql << " AND kind IN (";
-        for(size_t i=0;i<query.kinds.size();++i){if(i)sql << ",";sql << "?";}
-        sql << ")";
+    if (!impl_->db) {
+        throw std::runtime_error("database is not open");
     }
-    if(query.start_unix)sql << " AND created_at >= ?";
-    if(query.end_unix)sql << " AND created_at <= ?";
-    if(query.favorites_only){
-        sql << " AND is_favorite = 1";
-        if(query.favorite_group_id)sql << " AND favorite_group_id = ?";
-    } else {
-        sql << " AND is_phrase = 0";
-        if(!query.include_favorites)sql << " AND is_favorite = 0";
-    }
-    if(has_query)sql << " AND (text LIKE ? ESCAPE '\\' OR preview LIKE ? ESCAPE '\\' OR search_text LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')";
-    sql << ";";
-    Statement stmt(impl_->db,sql.str().c_str());
-    int bind=1;
-    for(auto kind:query.kinds)sqlite3_bind_int(stmt.get(),bind++,static_cast<int>(kind));
-    if(query.start_unix)sqlite3_bind_int64(stmt.get(),bind++,*query.start_unix);
-    if(query.end_unix)sqlite3_bind_int64(stmt.get(),bind++,*query.end_unix);
-    if(query.favorites_only && query.favorite_group_id)sqlite3_bind_int64(stmt.get(),bind++,*query.favorite_group_id);
-    if(has_query){
-        std::wstring escaped;
-        escaped.reserve(needle.size()+2);escaped.push_back(L'%');
-        for(wchar_t ch:needle){if(ch==L'%'||ch==L'_'||ch==L'\\')escaped.push_back(L'\\');escaped.push_back(ch);}
-        escaped.push_back(L'%');
-        for(int i=0;i<4;++i)BindText(stmt.get(),bind++,escaped);
-    }
-    return sqlite3_step(stmt.get())==SQLITE_ROW?sqlite3_column_int(stmt.get(),0):0;
+    // Counting has to use the same matcher as Query(): a LIKE-only count would report 0 for
+    // multi-word or fuzzy searches that Query() happily returns, and would disagree on case.
+    int count = 0;
+    RunHistoryQuery(impl_->db, query, 0, &count);
+    return count;
 }
 
 std::map<int64_t,int> HistoryStore::FavoriteGroupCounts() const {
@@ -994,6 +1039,9 @@ bool HistoryStore::SwapSortOrder(int64_t first_id, int64_t second_id) {
 }
 
 bool HistoryStore::Delete(int64_t id) {
+    if (!impl_->db) {
+        throw std::runtime_error("database is not open");
+    }
     const auto payloads = CollectPayloadPaths(impl_->db, "SELECT payload_path FROM history_items WHERE id = ?;",
                                               [&](sqlite3_stmt* stmt) { sqlite3_bind_int64(stmt, 1, id); });
     Statement stmt(impl_->db, "DELETE FROM history_items WHERE id = ?;");

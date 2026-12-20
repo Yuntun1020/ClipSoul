@@ -157,13 +157,13 @@ bool HotkeyShouldRegisterSystemHotkeys(bool keyboard_hook_installed) {
     // RegisterHotKey 由 user32 在系统层匹配，不受 UIPI 影响，这种场景下仍然可用。
     //
     // 反过来，钩子能拿到更准确的前台窗口（用来判断粘贴目标、屏蔽重复触发），所以也要保留。
-    // 同时启用时用 suppress_*_hotkey_count_ 吃掉钩子已经处理过的那次 WM_HOTKEY 回声。
+    // 钩子拦截按键后不一定产生 WM_HOTKEY，不能累计待忽略的次数。
     (void)keyboard_hook_installed;
     return true;
 }
 
-bool HotkeyHookShouldSuppressRegisteredHotkeyEcho(bool handled_by_hook) {
-    return handled_by_hook;
+bool HotkeyHookShouldSuppressRegisteredHotkeyEcho(std::optional<DWORD> hook_time, DWORD message_time) {
+    return hook_time && *hook_time == message_time;
 }
 
 bool HotkeyMatchesState(unsigned configured_modifiers, unsigned configured_vk, bool ctrl_down, bool alt_down,

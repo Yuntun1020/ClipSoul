@@ -16,6 +16,13 @@ ClipSoul::HistoryItem Item(int64_t id, std::wstring text) {
 }
 } // namespace
 
+TEST_CASE(ContinuousPasteHandlesDeletedLastItemAndShorterHistory) {
+    ClipSoul::ContinuousPasteCursor cursor;
+    const std::vector<ClipSoul::HistoryItem> items{Item(10, L"a"), Item(20, L"b"), Item(30, L"c")};
+    REQUIRE_EQ(cursor.NextFromSelection(items, 20)->id, 20);
+    REQUIRE_EQ(cursor.NextFromSelection({items.front()}, 20)->id, 10);
+}
+
 TEST_CASE(ContinuousPasteCursorCyclesThroughHistoryOrder) {
     ClipSoul::ContinuousPasteCursor cursor;
     const std::vector<ClipSoul::HistoryItem> items{

@@ -50,7 +50,10 @@ private:
     bool RegisterHotkey();
     bool InstallKeyboardHook();
     void UninstallKeyboardHook();
-    void RefreshHotkeyRegistration();
+    bool RefreshHotkeyRegistration();
+    // Releases everything Initialize() may have created. Safe to call more than once and on a
+    // partially initialised instance (e.g. popup creation failed).
+    void Shutdown();
     void DebugLog(std::wstring_view message) const;
     void OnClipboardUpdate();
     void CaptureClipboard();
@@ -87,8 +90,8 @@ private:
     std::wstring initialization_error_;
     ContinuousPasteCursor continuous_paste_;
     HWND last_input_target_ = nullptr;
-    unsigned suppress_popup_hotkey_count_ = 0;
-    unsigned suppress_continuous_hotkey_count_ = 0;
+    std::optional<DWORD> popup_hook_time_;
+    std::optional<DWORD> continuous_hook_time_;
     bool hook_hotkey_down_ = false;
     unsigned hook_hotkey_vk_ = 0;
     bool buffered_alt_down_ = false;
@@ -99,6 +102,7 @@ private:
     // Cached once at startup: checking the environment / clipsoul.debug file on every log call
     // costs a filesystem hit even when logging is off.
     bool debug_log_enabled_ = false;
+    bool com_initialized_ = false;
     DWORD last_captured_sequence_ = 0;
     int clipboard_retry_count_ = 0;
     static App* keyboard_hook_app_;

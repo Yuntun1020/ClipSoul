@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <optional>
 #include <vector>
 
 namespace ClipSoul {
@@ -249,6 +250,25 @@ std::filesystem::path SaveDibBytes(const std::filesystem::path& cache_dir, const
     return path;
 }
 
+// Reads a DWORD-valued clipboard format (the owner's "may this be stored" flags) without trusting
+// the payload shape. Returns nullopt when the format is absent or the handle is not readable.
+std::optional<DWORD> ReadClipboardDword(UINT format) {
+    if (format == 0 || !IsClipboardFormatAvailable(format)) {
+        return std::nullopt;
+    }
+    HGLOBAL handle = static_cast<HGLOBAL>(GetClipboardData(format));
+    if (!handle || GlobalSize(handle) < sizeof(DWORD)) {
+        return std::nullopt;
+    }
+    const auto* value = static_cast<const DWORD*>(GlobalLock(handle));
+    if (!value) {
+        return std::nullopt;
+    }
+    const DWORD result = *value;
+    GlobalUnlock(handle);
+    return result;
+}
+
 // 把剪贴板里的 DIB 复制到本地缓冲（必须在剪贴板仍然打开时做），然后立刻解锁。
 // 哈希和写盘是这一步之后的纯本地工作，不需要再占着剪贴板不放。
 std::vector<char> CopyGlobalBytes(HGLOBAL handle) {
@@ -398,6 +418,8 @@ std::optional<CapturedContent> ClipboardCapture::Capture(HWND owner, bool* clipb
     static const UINT png_format = RegisterClipboardFormatW(L"PNG");
     // Convention used by password managers etc. to ask clipboard tools not to record the content.
     static const UINT exclude_format = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+    // Windows' own opt-out flag: a DWORD of 0 means "do not put this on the clipboard history".
+    static const UINT include_history_format = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
 
     // IsClipboardFormatAvailable does not require the clipboard to be open, so check the cheap
     // things first and only open the clipboard when there is something worth reading.
@@ -428,6 +450,13 @@ std::optional<CapturedContent> ClipboardCapture::Capture(HWND owner, bool* clipb
         if (clipboard_busy) {
             *clipboard_busy = true;
         }
+        return std::nullopt;
+    }
+
+    // Windows' own opt-out flags have to be read from the clipboard itself, so they are checked
+    // once it is open. A DWORD of 0 means "do not store this", which is how password managers and
+    // Win+V's own history stay out of third-party clipboard tools.
+    if (const auto allowed = ReadClipboardDword(include_history_format); allowed && *allowed == 0) {
         return std::nullopt;
     }
 
@@ -503,8 +532,15 @@ std::optional<CapturedContent> ClipboardCapture::CaptureFiles() const {
     content.kind = ClipboardKind::Files;
     for (UINT i = 0; i < count; ++i) {
         const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        if (length == 0) {
+            continue;
+        }
+        // resize() gives exactly `length` characters plus the null terminator, so the API never has
+        // to write past the end of the string's storage.
         std::wstring path(length, L'\0');
-        DragQueryFileW(drop, i, path.data(), length + 1);
+        if (DragQueryFileW(drop, i, path.data(), length + 1) != length) {
+            continue;
+        }
         content.files.push_back(path);
         if (!content.search_text.empty()) {
             content.search_text.push_back(L' ');

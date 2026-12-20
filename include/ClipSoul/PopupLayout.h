@@ -21,6 +21,25 @@ struct UiRect {
     float Height() const { return bottom - top; }
 };
 
+// Points and bounds are in the same logical coordinate system as menu hit testing.
+struct SubmenuAim {
+    void Start(POINT point);
+    bool Protect(POINT point, const UiRect& child, uint64_t now);
+    bool Expired(uint64_t now) const;
+
+private:
+    std::optional<POINT> origin_;
+    float best_progress_ = 0;
+    uint64_t deadline_ = 0;
+};
+
+struct ContextMenuLayout {
+    UiRect parent;
+    UiRect child;
+};
+
+ContextMenuLayout LayoutContextMenu(POINT origin, int width, int height, size_t groups);
+
 struct UiOffset {
     float x = 0.0f;
     float y = 0.0f;
@@ -498,7 +517,7 @@ RECT PopupDpiChangedWindowRect(RECT suggested, SIZE desired_size);
 bool PopupPaintShouldUpdateLayout();
 bool PopupShouldAnimateHoverWhileResizing(bool resizing_window);
 bool PopupShouldActivateWhenShown(bool keyboard_invocation);
-bool PopupShouldActivateForShellSurface(bool shell_surface);
+
 // Heuristic: does this target look like a game (Unity/Unreal/game process names)?
 bool PopupTargetLooksLikeGame(std::wstring_view class_name, std::wstring_view process_name);
 // Fullscreen games must never be robbed of the foreground: doing so makes them rebuild input

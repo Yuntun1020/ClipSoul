@@ -48,6 +48,10 @@ App::App(HINSTANCE instance)
 
 App::~App() {
     UninstallKeyboardHook();
+    if (com_initialized_) {
+        CoUninitialize();
+        com_initialized_ = false;
+    }
 }
 
 int App::Run(int) {
@@ -57,6 +61,9 @@ int App::Run(int) {
             message += L"\n\n";
             message += initialization_error_;
         }
+        // Initialize() may have got as far as creating the window, the tray icon or the hook. Release
+        // them before the message box so a retry does not collide with a half-alive instance.
+        Shutdown();
         MessageBoxW(nullptr, message.c_str(), L"ClipSoul", MB_ICONERROR);
         return 1;
     }
@@ -85,7 +92,10 @@ bool App::Initialize() {
     try {
         INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_DATE_CLASSES};
         InitCommonControlsEx(&icc);
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        // RPC_E_CHANGED_MODE means another component already initialised COM differently; we can
+        // still use COM, but we must not call CoUninitialize for it.
+        com_initialized_ = SUCCEEDED(com_result);
 
         WNDCLASSW wc{};
         wc.lpfnWndProc = App::WindowProc;
@@ -108,11 +118,16 @@ bool App::Initialize() {
         storage_dir_ = LoadStorageDir();
         store_.Open(storage_dir_ / L"clipsoul.db");
         settings_ = store_.LoadSettings();
-        const bool had_start_with_windows = GetStartWithWindows();
-        settings_.start_with_windows = had_start_with_windows;
+        // The registry/task is the source of truth for autostart: an uninstaller or another tool may
+        // have removed the entry behind our back. Only write when it actually differs, so a normal
+        // start no longer rewrites the settings table (and runs a trim) on every launch.
+        const bool start_with_windows = GetStartWithWindows();
         ApplyAppSettingsDefaults(settings_);
-        store_.SaveSettings(settings_);
-        if (had_start_with_windows && IsProcessElevated()) {
+        if (settings_.start_with_windows != start_with_windows) {
+            settings_.start_with_windows = start_with_windows;
+            store_.SaveSettings(settings_);
+        }
+        if (start_with_windows && IsProcessElevated()) {
             // 自启项存在、而且这次是以管理员身份运行：顺手把它升级成「最高权限」的计划任务。
             // 否则它会继续以普通权限开机启动，用户就还得每次手动以管理员身份运行。
             // 失败也不影响本次运行，只是自启仍是普通权限。
@@ -158,17 +173,21 @@ bool App::RegisterHotkey() {
     return popup_registered;
 }
 
-void App::RefreshHotkeyRegistration() {
+bool App::RefreshHotkeyRegistration() {
     UnregisterHotKey(hwnd_, HOTKEY_ID_POPUP);
     UnregisterHotKey(hwnd_, HOTKEY_ID_CONTINUOUS_PASTE);
     const bool keyboard_hook_installed = keyboard_hook_ != nullptr;
-    if (HotkeyShouldRegisterSystemHotkeys(keyboard_hook_installed)) {
-        DebugLog(keyboard_hook_installed ? L"system hotkeys enabled with keyboard hook fallback"
-                                         : L"system hotkeys enabled as fallback");
-        RegisterHotkey();
-    } else {
+    if (!HotkeyShouldRegisterSystemHotkeys(keyboard_hook_installed)) {
         DebugLog(L"keyboard hook active; system hotkeys disabled");
+        return true;
     }
+    DebugLog(keyboard_hook_installed ? L"system hotkeys enabled with keyboard hook fallback"
+                                     : L"system hotkeys enabled as fallback");
+    const bool popup_registered = RegisterHotkey();
+    if (!popup_registered) {
+        DebugLog(L"popup hotkey registration failed");
+    }
+    return popup_registered;
 }
 
 bool App::InstallKeyboardHook() {
@@ -204,6 +223,23 @@ void App::UninstallKeyboardHook() {
     }
 }
 
+void App::Shutdown() {
+    UninstallKeyboardHook();
+    if (hwnd_) {
+        UnregisterHotKey(hwnd_, HOTKEY_ID_POPUP);
+        UnregisterHotKey(hwnd_, HOTKEY_ID_CONTINUOUS_PASTE);
+    }
+    tray_.Remove();
+    monitor_.Stop();
+    settings_window_.reset();
+    popup_.reset();
+    capture_.reset();
+    if (hwnd_) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+}
+
 void App::TogglePaused() {
     settings_.paused = !settings_.paused;
     store_.SaveSettings(settings_);
@@ -213,7 +249,14 @@ void App::SaveSettings(const AppSettings& settings) {
     settings_ = settings;
     store_.SaveSettings(settings_);
     SetStartWithWindows(settings_.start_with_windows);
-    RefreshHotkeyRegistration();
+    if (!RefreshHotkeyRegistration()) {
+        // Registration can fail when another program owns the chord. The keyboard hook still works
+        // in most cases, but the user deserves to know why their shortcut may not respond first.
+        MessageBoxW(hwnd_,
+                    L"热键注册失败：可能已被其它程序占用。\n\n"
+                    L"如果快捷键在部分程序里没有反应，请改用其它组合。",
+                    L"ClipSoul", MB_OK | MB_ICONWARNING);
+    }
     RefreshPopupTheme();
 }
 
@@ -388,13 +431,12 @@ void App::OnContinuousPasteHotkey(HWND target) {
     query.include_favorites = true;
     const auto items = store_.Query(query);
     const auto selected_id = popup_ ? popup_->SelectedItemId() : std::nullopt;
-    if (const auto item = continuous_paste_.NextFromSelection(items, selected_id)) {
+    auto pending = continuous_paste_;
+    if (const auto item = pending.NextFromSelection(items, selected_id)) {
         auto load_full = [this](int64_t id) { return store_.Get(id); };
-        if (paste_controller_.RestoreToClipboard(*item, hwnd_, load_full)) {
-            paste_controller_.SendPaste(target, PasteShortcutOptions{false});
-            if (popup_) {
-                popup_->AdvanceSelectionAfterContinuousPaste();
-            }
+        if (paste_controller_.RestoreToClipboard(*item, hwnd_, load_full) &&
+            paste_controller_.SendPaste(target)) {
+            continuous_paste_ = pending;
         }
     }
 }
@@ -411,17 +453,11 @@ HWND App::CurrentInputTarget() const {
 }
 
 bool App::ConsumeSuppressedRegisteredHotkey(WPARAM hotkey_id) {
-    unsigned* counter = nullptr;
-    if (hotkey_id == HOTKEY_ID_POPUP) {
-        counter = &suppress_popup_hotkey_count_;
-    } else if (hotkey_id == HOTKEY_ID_CONTINUOUS_PASTE) {
-        counter = &suppress_continuous_hotkey_count_;
-    }
-    if (!counter || *counter == 0) {
-        return false;
-    }
-    --(*counter);
-    return true;
+    if (hotkey_id != HOTKEY_ID_POPUP && hotkey_id != HOTKEY_ID_CONTINUOUS_PASTE) return false;
+    auto& pending = hotkey_id == HOTKEY_ID_POPUP ? popup_hook_time_ : continuous_hook_time_;
+    const bool echo = HotkeyHookShouldSuppressRegisteredHotkeyEcho(pending, static_cast<DWORD>(GetMessageTime()));
+    pending.reset();
+    return echo;
 }
 
 void App::ReplayBufferedAltTap() {
@@ -443,7 +479,9 @@ void App::ReplayBufferedAltTap() {
         inputs[i].ki.dwFlags = i == 1 ? KEYEVENTF_KEYUP : 0;
         inputs[i].ki.dwExtraInfo = kClipSoulInjectedInputExtraInfo;
     }
-    SendInput(2, inputs, sizeof(INPUT));
+    if (SendInput(2, inputs, sizeof(INPUT)) != 2) {
+        DebugLog(L"replaying buffered Alt failed (input blocked?)");
+    }
 }
 
 LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
@@ -530,6 +568,7 @@ LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
         }
         swallow_alt_release_ = buffered_alt_down_;
         buffered_alt_down_ = false;
+        popup_hook_time_ = event->time;
         PostMessageW(hwnd_, WM_CLIPSOUL_HOOK_HOTKEY, HOTKEY_ID_POPUP,
                       reinterpret_cast<LPARAM>(HotkeyMessageTarget(foreground, CurrentInputTarget())));
         return 1;
@@ -543,9 +582,7 @@ LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
             buffered_alt_down_ &&
             HotkeyShouldKeepBufferedAltAfterHandledHotkey(settings_.continuous_paste_hotkey_modifiers,
                                                           ctrl_down, shift_down, win_down);
-        if (HotkeyHookShouldSuppressRegisteredHotkeyEcho(true)) {
-            ++suppress_continuous_hotkey_count_;
-        }
+        continuous_hook_time_ = event->time;
         PostMessageW(hwnd_, WM_CLIPSOUL_HOOK_HOTKEY, HOTKEY_ID_CONTINUOUS_PASTE,
                      reinterpret_cast<LPARAM>(HotkeyMessageTarget(foreground, CurrentInputTarget())));
         return 1;
@@ -586,11 +623,7 @@ LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
         log += std::to_wstring(vk);
         DebugLog(log);
     }
-    if (HotkeyHookShouldSuppressRegisteredHotkeyEcho(true) && popup_hotkey) {
-        ++suppress_popup_hotkey_count_;
-    } else if (HotkeyHookShouldSuppressRegisteredHotkeyEcho(true)) {
-        ++suppress_continuous_hotkey_count_;
-    }
+    (popup_hotkey ? popup_hook_time_ : continuous_hook_time_) = event->time;
     if (HotkeyShouldTrackHandledKeyUp(true, vk)) {
         hook_hotkey_down_ = true;
         hook_hotkey_vk_ = vk;

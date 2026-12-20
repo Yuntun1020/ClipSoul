@@ -4,7 +4,7 @@
 
 namespace ClipSoul {
 
-constexpr std::wstring_view kClipSoulVersion = L"v2.0.0";
+constexpr std::wstring_view kClipSoulVersion = L"v2.1.0";
 constexpr std::wstring_view kClipSoulProjectUrl = L"https://github.com/Yuntun1020/ClipSoul";
 constexpr std::wstring_view kClipSoulProjectDisplayUrl = L"github.com/Yuntun1020/ClipSoul";
 

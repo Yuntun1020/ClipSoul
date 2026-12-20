@@ -906,7 +906,6 @@ bool SettingsWindow::PointerInsideRect(const UiRect& rect, int scroll_offset) co
     GetCursorPos(&cursor);
     ScreenToClient(hwnd_, &cursor);
     // 边框判定直接在物理像素上做半开区间 [left, right)，避免 DPI 换算取整带来 1px 的错判。
-    const int scale = DpiScale(hwnd_, 96);
     const int scroll_px = DpiScale(hwnd_, scroll_offset);
     const int left = DpiScale(hwnd_, static_cast<int>(std::lround(rect.left)));
     const int top = DpiScale(hwnd_, static_cast<int>(std::lround(rect.top))) - scroll_px;

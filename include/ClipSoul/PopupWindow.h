@@ -140,6 +140,8 @@ private:
     void ApplyBackdrop();
     void ApplyWindowRegion();
     ID2D1Bitmap* LoadImagePreviewBitmap(const std::filesystem::path& path);
+    ID2D1Bitmap* DecodeImagePreview(const std::filesystem::path& path, unsigned max_dimension);
+    ID2D1Bitmap* DetailPreview(const std::filesystem::path& path, bool load);
     ID2D1Bitmap* LoadImageFilePreviewBitmap(const std::filesystem::path& path);
     ID2D1Bitmap* CachedImagePreviewBitmap(const std::filesystem::path& path) const;
     IconId ToWindowIcon(PopupIconAssetSlot slot) const;
@@ -170,6 +172,7 @@ private:
     int HitTestContextMenu(POINT point, bool submenu = false) const;
     bool ContextRowEnabled(int row) const;
     void CloseContextMenu();
+    void UpdateContextHover(POINT point);
     void ExecuteContextCommand(int row, bool submenu = false);
     void ShowToast(std::wstring text);
     void BeginRemoval(const std::set<int64_t>& ids);
@@ -356,11 +359,14 @@ private:
     // handled by clearing it whenever the text formats are recreated.
     std::map<std::pair<std::wstring, const void*>, float> text_width_cache_;
     std::map<std::wstring, ID2D1Bitmap*> image_preview_cache_;
+    std::filesystem::path detail_preview_path_;
+    ID2D1Bitmap* detail_preview_ = nullptr;
     int filter_preset_ = 0;
     bool paused_ = false;
     bool animations_enabled_ = true;
     bool context_menu_open_ = false;
     bool context_submenu_open_ = false;
+    SubmenuAim submenu_aim_;
     bool closing_context_menu_ = false;
     std::optional<int64_t> context_item_id_;
     POINT context_origin_{};

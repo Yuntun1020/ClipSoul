@@ -52,7 +52,7 @@ bool HotkeyHookShouldBypassSettingsWindow(HWND foreground, HWND settings_window,
 // registration must stay active as the reliable path. The hook is still kept for its
 // richer foreground-window information.
 bool HotkeyShouldRegisterSystemHotkeys(bool keyboard_hook_installed);
-bool HotkeyHookShouldSuppressRegisteredHotkeyEcho(bool handled_by_hook);
+bool HotkeyHookShouldSuppressRegisteredHotkeyEcho(std::optional<DWORD> hook_time, DWORD message_time);
 bool HotkeyMatchesState(unsigned configured_modifiers, unsigned configured_vk, bool ctrl_down, bool alt_down,
                         bool shift_down, bool win_down, unsigned vk);
 bool HotkeyOpenPopupShouldHandleKey(unsigned vk);

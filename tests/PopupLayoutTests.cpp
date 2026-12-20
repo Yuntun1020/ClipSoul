@@ -19,6 +19,58 @@ void RequireNear(float actual, float expected, float tolerance = 0.01f) {
 }
 } // namespace
 
+TEST_CASE(ContextMenusReserveSpaceAtIntermediateClickPositions) {
+    const auto panels = ClipSoul::LayoutContextMenu({115, 135}, 340, 560, 3);
+    REQUIRE(panels.child.right + 6 <= panels.parent.left);
+    RequireNear(panels.parent.Width(), 168);
+    RequireNear(panels.child.Width(), 150);
+    for (int width : {300, 301, 320, 339, 340, 460, 760}) {
+        for (int x = 0; x <= width; ++x) {
+            for (int groups : {0, 3, 50}) {
+                const auto layout = ClipSoul::LayoutContextMenu({x, 359}, width, 360, groups);
+                REQUIRE(layout.child.right + 6 <= layout.parent.left ||
+                        layout.parent.right + 6 <= layout.child.left);
+                for (const auto& rect : {layout.parent, layout.child}) {
+                    REQUIRE(rect.left >= 8 && rect.right <= width - 8);
+                    REQUIRE(rect.top >= 8 && rect.bottom <= 352);
+                    REQUIRE(rect.Width() >= 130);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(SubmenuAimProtectsDiagonalTravelInBothDirections) {
+    for (const LONG sign : {-1L, 1L}) {
+        const ClipSoul::UiRect child = sign < 0 ? ClipSoul::UiRect{0, 90, 100, 240}
+                                               : ClipSoul::UiRect{300, 90, 400, 240};
+        ClipSoul::SubmenuAim aim;
+        aim.Start({200, 110});
+        REQUIRE(aim.Protect({200 + sign * 35, 150}, child, 10));
+        REQUIRE(aim.Protect({200 + sign * 32, 151}, child, 50));
+        REQUIRE(aim.Protect({200 + sign * 80, 210}, child, 260));
+        REQUIRE(!aim.Expired(559));
+        REQUIRE(aim.Expired(560));
+        REQUIRE(!aim.Protect({200 + sign * 80, 210}, child, 560));
+    }
+}
+
+TEST_CASE(SubmenuAimAllowsUpwardTravelButRejectsReversalAndVerticalSwitches) {
+    const ClipSoul::UiRect child{0, 0, 100, 180};
+    ClipSoul::SubmenuAim aim;
+    REQUIRE(!aim.Protect({150, 90}, child, 0));
+    aim.Start({200, 160});
+    REQUIRE(!aim.Protect({200, 125}, child, 10));
+    REQUIRE(!aim.Protect({208, 125}, child, 20));
+    REQUIRE(!aim.Protect({195, 110}, child, 30));
+    REQUIRE(aim.Protect({150, 90}, child, 40));
+    REQUIRE(!aim.Protect({165, 90}, child, 50));
+    REQUIRE(aim.Protect({150, 90}, child, 310));
+    REQUIRE(aim.Expired(340));
+    aim.Start({185, 160});
+    REQUIRE(!aim.Expired(350));
+}
+
 TEST_CASE(PopupToolbarButtonsFitCompactPanel) {
     const auto metrics = ClipSoul::PopupMetrics();
     const auto layout = ClipSoul::BuildPopupToolbarLayout(false);
@@ -536,16 +588,12 @@ TEST_CASE(PopupSearchDisplayTextShowsQueryOrPlaceholder) {
     REQUIRE(!ClipSoul::PopupPaintShouldUpdateLayout());
     REQUIRE(!ClipSoul::PopupShouldAnimateHoverWhileResizing(true));
     REQUIRE(ClipSoul::PopupShouldAnimateHoverWhileResizing(false));
-    // 键盘呼出也必须激活：弹窗一旦是 NOACTIVATE 就永远收不到 WM_ACTIVATE(WA_INACTIVE)，
-    // 「点外面自动收起」只能靠轮询鼠标状态，而提权窗口在前台时 UIPI 让普通进程读不到
-    // 鼠标按键。激活后点到任何窗口都会收到失活通知，跨权限等级可靠。
-    REQUIRE(ClipSoul::PopupShouldActivateWhenShown(true));
+    // 热键呼出和后续置顶都不能抢走输入焦点。
+    REQUIRE(!ClipSoul::PopupShouldActivateWhenShown(true));
     REQUIRE(ClipSoul::PopupShouldActivateWhenShown(false));
-    REQUIRE(ClipSoul::PopupShouldActivateForShellSurface(true));
-    REQUIRE(!ClipSoul::PopupShouldActivateForShellSurface(false));
-    REQUIRE(ClipSoul::PopupShowShouldActivate(true, false));
+    REQUIRE(!ClipSoul::PopupShowShouldActivate(true, false));
     REQUIRE(ClipSoul::PopupShowShouldActivate(false, false));
-    REQUIRE(ClipSoul::PopupShowShouldActivate(true, true));
+    REQUIRE(!ClipSoul::PopupShowShouldActivate(true, true));
     REQUIRE(ClipSoul::PopupShowShouldActivate(false, true));
     REQUIRE(!ClipSoul::PopupSetWindowPosShouldUseNoActivate(true));
     REQUIRE(ClipSoul::PopupSetWindowPosShouldUseNoActivate(false));
@@ -589,7 +637,8 @@ TEST_CASE(PopupSearchDisplayTextShowsQueryOrPlaceholder) {
     REQUIRE(!ClipSoul::PopupShouldAutoFocusSearchOnShow(false));
     REQUIRE(ClipSoul::PopupWindowShouldUseNoActivateStyle());
     REQUIRE(ClipSoul::PopupNativeSearchCueBannerShowsWhenFocused());
-    REQUIRE(ClipSoul::PopupImageFilePreviewDecodePixelLimit() <= 256);
+    REQUIRE(ClipSoul::PopupImageFilePreviewDecodePixelLimit() <= 96);
+    REQUIRE(ClipSoul::PopupImagePreviewDecodePixelLimit() >= 180);
     REQUIRE(ClipSoul::PopupImagePreviewDecodePixelLimit() <= 256);
     const auto wide_preview = ClipSoul::PopupPreviewDecodeSize(4000, 2000, ClipSoul::PopupImageFilePreviewDecodePixelLimit());
     REQUIRE_EQ(wide_preview.cx, static_cast<LONG>(ClipSoul::PopupImageFilePreviewDecodePixelLimit()));

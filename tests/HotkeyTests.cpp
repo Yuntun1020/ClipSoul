@@ -145,8 +145,9 @@ TEST_CASE(HotkeyClassifiesBareAltChords) {
     // 只有 RegisterHotKey 还能用。钩子保留是为了拿准确的前台窗口。
     REQUIRE(ClipSoul::HotkeyShouldRegisterSystemHotkeys(true));
     REQUIRE(ClipSoul::HotkeyShouldRegisterSystemHotkeys(false));
-    REQUIRE(ClipSoul::HotkeyHookShouldSuppressRegisteredHotkeyEcho(true));
-    REQUIRE(!ClipSoul::HotkeyHookShouldSuppressRegisteredHotkeyEcho(false));
+    REQUIRE(ClipSoul::HotkeyHookShouldSuppressRegisteredHotkeyEcho(120, 120));
+    REQUIRE(!ClipSoul::HotkeyHookShouldSuppressRegisteredHotkeyEcho(120, 360));
+    REQUIRE(!ClipSoul::HotkeyHookShouldSuppressRegisteredHotkeyEcho(std::nullopt, 0));
 
     REQUIRE(ClipSoul::HotkeyOpenPopupShouldHandleKey(VK_ESCAPE));
     // 弹窗在游戏前台里不抢焦点，回车必须由钩子转发，否则游戏里无法粘贴。

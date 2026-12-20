@@ -21,7 +21,7 @@ TEST_CASE(AppSettingsDefaultsUseAltC) {
 }
 
 TEST_CASE(AppVersionLabelIsCurrentRelease) {
-    REQUIRE_EQ(std::wstring(ClipSoul::kClipSoulVersion), std::wstring(L"v2.0.0"));
+    REQUIRE_EQ(std::wstring(ClipSoul::kClipSoulVersion), std::wstring(L"v2.1.0"));
 }
 
 TEST_CASE(AppProjectUrlPointsToOpenSourceRepository) {
@@ -29,8 +29,9 @@ TEST_CASE(AppProjectUrlPointsToOpenSourceRepository) {
 }
 
 TEST_CASE(AppProjectDisplayUrlShowsFullRepositoryPath) {
-    REQUIRE_EQ(std::wstring(ClipSoul::kClipSoulProjectDisplayUrl), std::wstring(L"github.com/Yuntun1020/ClipSoul"));
-    REQUIRE_EQ(ClipSoul::kClipSoulProjectDisplayUrl.size(), std::wstring_view(L"github.com/Yuntun1020/ClipSoul").size());
+    const std::wstring_view display_url = ClipSoul::kClipSoulProjectDisplayUrl;
+    REQUIRE_EQ(std::wstring(display_url), std::wstring(L"github.com/Yuntun1020/ClipSoul"));
+    REQUIRE_EQ(display_url.size(), std::wstring_view(L"github.com/Yuntun1020/ClipSoul").size());
 }
 
 TEST_CASE(AppSettingsDefaultsMigrateLegacyCtrlShiftV) {
