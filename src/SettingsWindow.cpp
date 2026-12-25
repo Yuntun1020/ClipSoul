@@ -4,6 +4,12 @@
 #include "ClipSoul/Hotkey.h"
 #include "ClipSoul/PopupLayout.h"
 #include "ClipSoul/Version.h"
+#include "ClipSoul/ReleaseVersion.h"
+#include <winhttp.h>
+#include <shellapi.h>
+#include <chrono>
+#include <thread>
+#pragma comment(lib, "winhttp.lib")
 #include "ClipSoul/Win32Util.h"
 #include "popup/IdleMemory.h"
 #include "popup/InkGlyphs.h"
@@ -57,7 +63,7 @@ constexpr float kBoxRadius = 7.0f;
 constexpr float kSectionHeight = 16.0f;
 constexpr float kLabelLineHeight = 18.0f;
 constexpr float kSmallLineHeight = 14.0f;
-constexpr float kContentBottom = 696.0f;
+constexpr float kContentBottom = 744.0f;
 constexpr float kFooterButtonWidth = 52.0f;
 constexpr float kFooterButtonHeight = 28.0f;
 
@@ -108,6 +114,38 @@ constexpr int kTargetThemeSystem = 17;
 constexpr int kTargetThemeLight = 18;
 constexpr int kTargetThemeDark = 19;
 constexpr int kTargetStorageReset = 20;
+constexpr int kTargetCheck = 21;
+constexpr int kTargetUpdate = 22;
+constexpr UINT_PTR kUpdateTimer = 67;
+
+// Inspect GitHub's redirect without following it. Only a numeric release tag
+// is returned to the UI, never an arbitrary URL supplied by the server.
+std::wstring FetchStableTag() {
+    using Http = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+    Http session(WinHttpOpen(L"ClipSoul Update", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        nullptr, nullptr, 0), WinHttpCloseHandle);
+    if (!session || !WinHttpSetTimeouts(session.get(), 4000, 5000, 5000, 7000)) return {};
+    Http host(WinHttpConnect(session.get(), L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0),
+              WinHttpCloseHandle);
+    if (!host) return {};
+    Http req(WinHttpOpenRequest(host.get(), L"HEAD", L"/Yuntun1020/ClipSoul/releases/latest",
+        nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+    if (!req || !WinHttpSetOption(req.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)) ||
+        !WinHttpSendRequest(req.get(), nullptr, 0, nullptr, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.get(), nullptr)) return {};
+    DWORD code = 0, len = sizeof(code);
+    if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        nullptr, &code, &len, nullptr) || (code != 302 && code != 301)) return {};
+    wchar_t location[512]{};
+    len = sizeof(location);
+    if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_LOCATION, nullptr, location, &len, nullptr)) return {};
+    std::wstring_view url(location, len / sizeof(wchar_t));
+    constexpr std::wstring_view prefix = L"https://github.com/Yuntun1020/ClipSoul/releases/tag/";
+    if (!url.starts_with(prefix)) return {};
+    const auto tag = url.substr(prefix.size());
+    return ParseReleaseVersion(tag) ? std::wstring(tag) : std::wstring{};
+}
 constexpr int kTargetSave = 100;
 constexpr int kTargetCancel = 101;
 
@@ -118,8 +156,6 @@ constexpr UINT_PTR kSettingsIdleMemoryTimer = 64;
 constexpr UINT_PTR kSettingsSaveCloseTimer = 66;
 constexpr int kSettingsSaveCloseDelayMs = 700;
 
-constexpr float kWindowTransformDurationMs = 220.0f;
-constexpr float kWindowOpacityDurationMs = 160.0f;
 constexpr float kToggleDurationMs = 220.0f;
 constexpr float kThemeDurationMs = 220.0f;
 constexpr float kHoverDurationMs = 70.0f;
@@ -275,7 +311,14 @@ UiRect FooterButtonRect(const SettingsRows& rows, int index) {
     return Rect(right - kFooterButtonWidth, top, right, top + kFooterButtonHeight);
 }
 
-int HitTestTarget(float x, float y, int scroll_offset, bool size_reset_visible) {
+UiRect UpdateButtonRect(const SettingsRows& rows, bool primary) {
+    const float y = rows.version + kVersionRowHeight + 10;
+    const float right = primary ? kContentRight : kContentRight - kFooterButtonWidth - 8;
+    return Rect(right - (primary ? kFooterButtonWidth : 82.0f), y, right, y + kFooterButtonHeight);
+}
+
+int HitTestTarget(float x, float y, int scroll_offset, bool size_reset_visible,
+                  bool checking, bool available) {
     if (Contains(Rect(kCloseLeft, kCloseTop, kCloseLeft + kCloseSize, kCloseTop + kCloseSize), x, y)) {
         return kTargetClose;
     }
@@ -290,6 +333,8 @@ int HitTestTarget(float x, float y, int scroll_offset, bool size_reset_visible) 
         return 0;
     }
     const float body_y = y + static_cast<float>(scroll_offset);
+    if (Contains(UpdateButtonRect(rows, false), x, body_y)) return checking ? 0 : kTargetCheck;
+    if (Contains(UpdateButtonRect(rows, true), x, body_y)) return available && !checking ? kTargetUpdate : 0;
 
     const auto limit_box = LimitBoxRect(rows);
     if (Contains(limit_box, x, body_y)) {
@@ -503,6 +548,11 @@ bool SettingsWindow::Create(HWND owner) {
 }
 
 void SettingsWindow::Show() {
+    if (IsWindowVisible(hwnd_)) {
+        if (window_transition_active_ && !window_transition_opening_) StartWindowTransition(true);
+        SetForegroundWindow(hwnd_);
+        return;
+    }
     LoadToControls();
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
@@ -510,7 +560,6 @@ void SettingsWindow::Show() {
                     DpiScale(hwnd_, static_cast<int>(kSettingsHeight))};
     const auto position = CenterWindowInWorkArea(size, work);
     scroll_offset_ = 0;
-    window_transition_rect_ = RECT{position.x, position.y, position.x + size.cx, position.y + size.cy};
     SetLayeredWindowAttributes(hwnd_, 0, 0, LWA_ALPHA);
     UpdateLimitEditPosition();
     SetWindowPos(hwnd_, HWND_TOPMOST, position.x, position.y, size.cx, size.cy,
@@ -876,9 +925,7 @@ void SettingsWindow::SetHoverTarget(int target) {
     hover_fade_target_ = hover_target_;
     hover_target_ = target;
     hover_progress_ = 0.0f;
-    if (target != 0) {
-        StartAnimationTimer();
-    }
+    StartAnimationTimer();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -895,7 +942,7 @@ void SettingsWindow::RefreshHoverFromCursor() {
     const int logical_x = MulDiv(cursor.x, 96, scale);
     const int logical_y = MulDiv(cursor.y, 96, scale);
     SetHoverTarget(HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y), scroll_offset_,
-                                 size_reset_target_visible_));
+                                 size_reset_target_visible_, update_check_.valid(), !available_tag_.empty()));
 }
 
 bool SettingsWindow::PointerInsideRect(const UiRect& rect, int scroll_offset) const {
@@ -957,86 +1004,51 @@ void SettingsWindow::StartWindowTransition(bool opening) {
     if (!hwnd_) {
         return;
     }
+    if (window_transition_active_ && opening == window_transition_opening_) return;
+    BYTE alpha = opening ? 0 : 255;
+    if (window_transition_active_) GetLayeredWindowAttributes(hwnd_, nullptr, &alpha, nullptr);
+    transition_from_ = alpha / 255.0f;
     window_transition_active_ = true;
     window_transition_opening_ = opening;
-    window_transition_progress_ = 0.0f;
-    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) | WS_EX_LAYERED);
-    SetLayeredWindowAttributes(hwnd_, 0, opening ? 0 : 255, LWA_ALPHA);
-    if (!opening && !(window_transition_active_ && window_transition_opening_)) {
-        RECT current{};
-        GetWindowRect(hwnd_, &current);
-        window_transition_rect_ = current;
-    }
+    window_transition_progress_ = 0;
     UpdateLimitEditPosition();
-    ApplyWindowTransitionFrame();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    UpdateWindow(hwnd_);
+    transition_start_ = GetTickCount64();
     StartAnimationTimer();
 }
 
-void SettingsWindow::ApplyWindowTransitionFrame() {
-    if (!window_transition_active_) {
-        return;
-    }
-    const float progress = Clamp01(window_transition_progress_);
-    const float eased = EasePanel(progress);
-    const float opacity_progress = std::min(1.0f, progress * kWindowTransformDurationMs / kWindowOpacityDurationMs);
-    const float alpha = window_transition_opening_ ? opacity_progress : 1.0f - opacity_progress;
-    const float scale = window_transition_opening_ ? 0.985f + 0.015f * eased : 1.0f - 0.015f * eased;
-    const float y_offset = window_transition_opening_ ? 10.0f * (1.0f - eased) : 10.0f * eased;
-
-    RECT final_rect = window_transition_rect_;
-    const int final_w = final_rect.right - final_rect.left;
-    const int final_h = final_rect.bottom - final_rect.top;
-    if (final_w <= 0 || final_h <= 0) {
-        return;
-    }
-    const int scaled_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(final_w) * scale)));
-    const int scaled_h = std::max(1, static_cast<int>(std::lround(static_cast<float>(final_h) * scale)));
-    const int center_x = (final_rect.left + final_rect.right) / 2;
-    const int center_y = (final_rect.top + final_rect.bottom) / 2;
-    const int offset_y = DpiScale(hwnd_, static_cast<int>(std::lround(y_offset)));
-    SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(std::lround(Clamp01(alpha) * 255.0f)), LWA_ALPHA);
-    SetWindowPos(hwnd_, HWND_TOPMOST, center_x - scaled_w / 2, center_y - scaled_h / 2 + offset_y,
-                 scaled_w, scaled_h, SWP_NOACTIVATE);
-}
-
 void SettingsWindow::AdvanceWindowTransition() {
-    window_transition_progress_ = std::min(
-        1.0f, window_transition_progress_ + kAnimationTickSeconds * 1000.0f / kWindowTransformDurationMs);
-    ApplyWindowTransitionFrame();
-    if (window_transition_progress_ >= 1.0f) {
-        EndWindowTransition();
-    }
-}
-
-void SettingsWindow::EndWindowTransition() {
-    const bool was_opening = window_transition_opening_;
-    window_transition_active_ = false;
-    window_transition_progress_ = 1.0f;
-    SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
-    if (was_opening) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, window_transition_rect_.left, window_transition_rect_.top,
-                     window_transition_rect_.right - window_transition_rect_.left,
-                     window_transition_rect_.bottom - window_transition_rect_.top, SWP_NOACTIVATE);
-        UpdateLimitEditPosition();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    } else {
-        ShowWindow(hwnd_, SW_HIDE);
+    const float duration = window_transition_opening_ ? 160.0f : 120.0f;
+    window_transition_progress_ = Clamp01(static_cast<float>(GetTickCount64() - transition_start_) / duration);
+    const float t = window_transition_progress_;
+    const float eased = t * t * (3.0f - 2.0f * t);
+    const float end = window_transition_opening_ ? 1.0f : 0.0f;
+    const float opacity = transition_from_ + (end - transition_from_) * eased;
+    SetLayeredWindowAttributes(hwnd_, 0, static_cast<BYTE>(std::lround(opacity * 255)), LWA_ALPHA);
+    if (t >= 1) {
+        window_transition_active_ = false;
+        if (!window_transition_opening_) ShowWindow(hwnd_, SW_HIDE);
     }
 }
 
 void SettingsWindow::StartAnimationTimer() {
-    if (!hwnd_) {
-        return;
-    }
-    if (animation_last_tick_ == 0) {
+    if (!hwnd_ || animation_last_tick_) return;
+    if (SetTimer(hwnd_, kSettingsAnimationTimer, 10, nullptr)) {
         animation_last_tick_ = GetTickCount64();
+    } else if (window_transition_active_) {
+        window_transition_active_ = false;
+        window_transition_progress_ = 1;
+        if (window_transition_opening_) {
+            SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+            UpdateLimitEditPosition();
+        } else ShowWindow(hwnd_, SW_HIDE);
     }
-    SetTimer(hwnd_, kSettingsAnimationTimer, 16, nullptr);
 }
 
 bool SettingsWindow::AnimationActive() const {
     for (int index = 0; index < kBoxHoverCount; ++index) {
-        if (box_hover_[index] > 0.0f) {
+        if (box_hover_[index] != (BoxHoverTarget(index) ? 1.0f : 0.0f)) {
             return true;
         }
     }
@@ -1051,6 +1063,7 @@ bool SettingsWindow::AnimationActive() const {
 void SettingsWindow::AdvanceAnimations() {
     if (!IsWindowVisible(hwnd_)) {
         KillTimer(hwnd_, kSettingsAnimationTimer);
+        animation_last_tick_ = 0;
         return;
     }
     // 按真实帧间隔推进，避免 SetTimer 抖动让动画忽快忽慢。
@@ -1062,6 +1075,7 @@ void SettingsWindow::AdvanceAnimations() {
     const bool was_window_transition = window_transition_active_;
     if (window_transition_active_) {
         AdvanceWindowTransition();
+        if (!IsWindowVisible(hwnd_) || window_transition_active_) return;
     }
     if (toggle_motion_progress_ < 1.0f) {
         AdvanceToggleMotion(elapsed_ms);
@@ -1214,7 +1228,7 @@ void SettingsWindow::Paint() {
     if (!render_target_ || !brush_) {
         return;
     }
-    // 窗口在入场动画里会被缩放，渲染目标必须跟随客户端尺寸，否则内容会被拉伸。
+    // Only resize when the actual client dimensions change.
     {
         RECT client{};
         GetClientRect(hwnd_, &client);
@@ -1578,6 +1592,26 @@ void SettingsWindow::Paint() {
     }
     hairline(kContentLeft, rows.project + kProjectRowHeight - 1.0f, kContentRight);
 
+    auto action_button = [&](UiRect box, int id, std::wstring_view label, bool primary, bool enabled) {
+        const float hover = enabled ? hover_alpha(id) : 0.0f;
+        const auto rect = scale_rect(box, enabled ? press_scale(id) : 1.0f);
+        if (primary && enabled) {
+            fill_round(rect, kBoxRadius, Brighten(ink, 1.0f + 0.3f * hover), 1.0f);
+        } else {
+            if (hover > 0) fill_round(rect, kBoxRadius, deep, hover);
+            stroke_round(Inset(rect, 0.5f), kBoxRadius - 0.5f, ink, ring_alpha, 1.0f);
+        }
+        draw_text(label, button_format_, rect, primary && enabled ? paper : (hover > 0 ? ink : ink2),
+                  enabled ? 1.0f : 0.45f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    };
+    const auto check_box = UpdateButtonRect(rows, false);
+    hairline(kContentLeft, rows.version + kVersionRowHeight - 1, kContentRight);
+    draw_text(update_status_, msg_format_, Rect(kContentLeft, check_box.top, check_box.left - 8, check_box.bottom),
+              ink2, 1.0f);
+    action_button(check_box, kTargetCheck, update_check_.valid() ? L"检查中…" : L"检查更新",
+                  false, !update_check_.valid());
+    action_button(UpdateButtonRect(rows, true), kTargetUpdate, L"更新", true,
+                  !available_tag_.empty() && !update_check_.valid());
     draw_row_label(rows.version, kVersionRowHeight, L"当前版本", L"", false, kContentRight);
     {
         std::wstring version(kClipSoulVersion);
@@ -1599,21 +1633,8 @@ void SettingsWindow::Paint() {
               Rect(kContentLeft, rows.footer_top, FooterButtonRect(rows, 0).left - 12.0f,
                    rows.footer_top + kFooterHeight),
               storage_save_failed_ ? seal : (save_message_ok_ ? ok : ink3), 1.0f);
-    {
-        const auto cancel = FooterButtonRect(rows, 0);
-        const float hover = hover_alpha(kTargetCancel);
-        if (hover > 0.0f) {
-            fill_round(scale_rect(cancel, press_scale(kTargetCancel)), kBoxRadius, deep, hover);
-        }
-        stroke_round(Inset(cancel, 0.5f), kBoxRadius - 0.5f, ink, ring_alpha, 1.0f);
-        draw_text(L"取消", button_format_, cancel, hover > 0.0f ? ink : ink2, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        const auto save = FooterButtonRect(rows, 1);
-        const float save_hover = hover_alpha(kTargetSave);
-        const auto save_scaled = scale_rect(save, press_scale(kTargetSave));
-        fill_round(save_scaled, kBoxRadius, Brighten(ink, 1.0f + 0.3f * save_hover), 1.0f);
-        draw_text(L"保存", button_format_, save_scaled, paper, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
-    }
+    action_button(FooterButtonRect(rows, 0), kTargetCancel, L"取消", false, true);
+    action_button(FooterButtonRect(rows, 1), kTargetSave, L"保存", true, true);
 
     // ---------- 图标提示 ----------
     if (tooltip_progress_ > 0.001f && tooltip_target_ != 0) {
@@ -1660,6 +1681,7 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         if (!wparam) {
             SetTimer(hwnd_, kSettingsIdleMemoryTimer, 750, nullptr);
             KillTimer(hwnd_, kSettingsAnimationTimer);
+            animation_last_tick_ = 0;
             if (tracking_mouse_) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_CANCEL | TME_LEAVE, hwnd_, 0};
                 TrackMouseEvent(&track);
@@ -1695,7 +1717,6 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
             return 0;
         }
         if (wparam == VK_ESCAPE) {
-            LoadToControls();
             BeginHide();
             return 0;
         }
@@ -1713,6 +1734,23 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         return 0;
     }
     case WM_TIMER:
+        if (wparam == kUpdateTimer) {
+            if (!update_check_.valid()) { KillTimer(hwnd_, kUpdateTimer); return 0; }
+            if (update_check_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return 0;
+            KillTimer(hwnd_, kUpdateTimer);
+            std::wstring tag;
+            try { tag = update_check_.get(); } catch (...) { tag.clear(); }
+            if (tag.empty()) update_status_ = L"检查失败，请重试";
+            else if (ParseReleaseVersion(tag) > ParseReleaseVersion(kClipSoulVersion)) {
+                available_tag_ = tag;
+                update_status_ = L"发现 " + tag;
+            } else update_status_ = L"已是最新版本";
+            if (IsWindowVisible(hwnd_)) {
+                RefreshHoverFromCursor();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (wparam == kSettingsIdleMemoryTimer) {
             popup_detail::TrimIdleWorkingSet(hwnd_, kSettingsIdleMemoryTimer);
             return 0;
@@ -1793,7 +1831,8 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int scale = DpiScale(hwnd_, 96);
         const int logical_x = MulDiv(point.x, 96, scale);
         const int logical_y = MulDiv(point.y, 96, scale);
-        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y), scroll_offset_, size_reset_target_visible_);
+        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
+            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
         const bool hand = IsInteractiveTarget(target) && target != kTargetLimit;
         SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
         return TRUE;
@@ -1802,7 +1841,8 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int scale = DpiScale(hwnd_, 96);
         const int logical_x = MulDiv(GET_X_LPARAM(lparam), 96, scale);
         const int logical_y = MulDiv(GET_Y_LPARAM(lparam), 96, scale);
-        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y), scroll_offset_, size_reset_target_visible_);
+        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
+            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
         pressed_target_ = target;
         if (target == kTargetLimit) {
             SetFocus(limit_edit_);
@@ -1819,7 +1859,8 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int scale = DpiScale(hwnd_, 96);
         const int logical_x = MulDiv(GET_X_LPARAM(lparam), 96, scale);
         const int logical_y = MulDiv(GET_Y_LPARAM(lparam), 96, scale);
-        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y), scroll_offset_, size_reset_target_visible_);
+        const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
+            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
         const int pressed = pressed_target_;
         pressed_target_ = 0;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1829,7 +1870,6 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         switch (target) {
         case kTargetClose:
         case kTargetCancel:
-            LoadToControls();
             BeginHide();
             return 0;
         case kTargetSave:
@@ -1856,6 +1896,32 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         case kTargetThemeSystem: SetThemeMode(0); return 0;
         case kTargetThemeLight: SetThemeMode(1); return 0;
         case kTargetThemeDark: SetThemeMode(2); return 0;
+        case kTargetCheck: {
+            if (update_check_.valid()) return 0;
+            available_tag_.clear();
+            update_status_ = L"检查失败，请重试";
+            if (SetTimer(hwnd_, kUpdateTimer, 100, nullptr)) {
+                try {
+                    std::packaged_task<std::wstring()> task(FetchStableTag);
+                    auto result = task.get_future();
+                    std::thread(std::move(task)).detach();
+                    update_check_ = std::move(result);
+                    update_status_ = L"正在连接 GitHub";
+                } catch (...) { KillTimer(hwnd_, kUpdateTimer); }
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+        case kTargetUpdate: {
+            if (available_tag_.empty() || update_check_.valid()) return 0;
+            const auto url = std::wstring(kClipSoulProjectUrl) + L"/releases/download/" +
+                             available_tag_ + L"/ClipSoul.exe";
+            const auto result = ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            update_status_ = reinterpret_cast<INT_PTR>(result) > 32 ?
+                L"请在浏览器查看下载" : L"无法打开浏览器";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         case kTargetProjectUrl:
             ShellExecuteW(hwnd_, L"open", kClipSoulProjectUrl.data(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;

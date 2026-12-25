@@ -3,6 +3,16 @@
 #include "ClipSoul/HistoryStore.h"
 #include "ClipSoul/StorageConfig.h"
 #include "ClipSoul/Version.h"
+#include "ClipSoul/ReleaseVersion.h"
+
+TEST_CASE(StableUpdateTagsCompareNumerically) {
+    using ClipSoul::ParseReleaseVersion;
+    REQUIRE(ParseReleaseVersion(ClipSoul::kClipSoulVersion).has_value());
+    REQUIRE(ParseReleaseVersion(L"v2.10.0") > ParseReleaseVersion(L"v2.9.9"));
+    REQUIRE(!ParseReleaseVersion(L"v2.1.0-beta"));
+    REQUIRE(!ParseReleaseVersion(L"v2.1.0/extra"));
+    REQUIRE(!ParseReleaseVersion(L"v2.1"));
+}
 #include "ClipSoul/ProcessElevation.h"
 
 #include <Windows.h>
@@ -21,7 +31,7 @@ TEST_CASE(AppSettingsDefaultsUseAltC) {
 }
 
 TEST_CASE(AppVersionLabelIsCurrentRelease) {
-    REQUIRE_EQ(std::wstring(ClipSoul::kClipSoulVersion), std::wstring(L"v2.1.0"));
+    REQUIRE_EQ(std::wstring(ClipSoul::kClipSoulVersion), std::wstring(L"v2.1.1"));
 }
 
 TEST_CASE(AppProjectUrlPointsToOpenSourceRepository) {

@@ -5,6 +5,7 @@
 #include <dwrite.h>
 
 #include <memory>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,9 @@ public:
 
 private:
     void LoadToControls();
+    std::future<std::wstring> update_check_;
+    std::wstring available_tag_;
+    std::wstring update_status_ = L"软件更新";
     bool SaveFromControls();
     void ApplyBackdrop();
     void Paint();
@@ -56,11 +60,9 @@ private:
     void StartHotkeyCapture(bool continuous_paste);
     void SetCapturedHotkey(WPARAM vk);
     bool HotkeyAvailableForSelection(unsigned modifiers, unsigned vk, bool continuous_paste) const;
-    // Ink Ledger 动画：窗口淡入淡出 + 上浮，与预览缓动一致。
+    // Ink Ledger 动画：窗口淡入淡出，与预览缓动一致。
     void StartWindowTransition(bool opening);
     void AdvanceWindowTransition();
-    void ApplyWindowTransitionFrame();
-    void EndWindowTransition();
     void BeginHide();
     void StartSizeResetMotion(bool visible);
     void AdvanceSizeResetMotion(float elapsed_ms);
@@ -122,7 +124,8 @@ private:
     bool window_transition_active_ = false;
     bool window_transition_opening_ = true;
     float window_transition_progress_ = 1.0f;
-    RECT window_transition_rect_{};
+    ULONGLONG transition_start_ = 0;
+    float transition_from_ = 0;
 
     ID2D1Factory* d2d_factory_ = nullptr;
     ID2D1HwndRenderTarget* render_target_ = nullptr;

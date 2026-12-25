@@ -12,6 +12,23 @@
 
 namespace ClipSoul {
 namespace {
+// Chromium sees a lone Alt when the hook consumes the chord's letter.
+// Mark the chord without swallowing the physical Alt release.
+void MaskChromiumMenuAlt(HWND target, unsigned modifiers) {
+    if (!target || !HotkeyUsesOnlyAlt(modifiers)) return;
+    wchar_t name[64]{};
+    if (!GetClassNameW(target, name, 64) || std::wstring_view(name) != L"Chrome_WidgetWin_1") return;
+    if (GetForegroundWindow() != target || !(GetAsyncKeyState(VK_MENU) & 0x8000)) return;
+    INPUT keys[2]{};
+    for (auto& key : keys) {
+        key.type = INPUT_KEYBOARD;
+        key.ki.wVk = 0xE8; // Unassigned virtual key.
+        key.ki.dwExtraInfo = kClipSoulInjectedInputExtraInfo;
+    }
+    keys[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    if (SendInput(2, keys, sizeof(INPUT)) == 1) SendInput(1, &keys[1], sizeof(INPUT));
+}
+
 constexpr wchar_t kAppWindowClass[] = L"ClipSoul.HiddenAppWindow";
 constexpr UINT_PTR kClipboardCaptureTimer = 1;
 // Wait a moment after WM_CLIPBOARDUPDATE before reading: many apps (Office, browsers, IDEs) fire
@@ -568,6 +585,7 @@ LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
         }
         swallow_alt_release_ = buffered_alt_down_;
         buffered_alt_down_ = false;
+        MaskChromiumMenuAlt(foreground, settings_.hotkey_modifiers);
         popup_hook_time_ = event->time;
         PostMessageW(hwnd_, WM_CLIPSOUL_HOOK_HOTKEY, HOTKEY_ID_POPUP,
                       reinterpret_cast<LPARAM>(HotkeyMessageTarget(foreground, CurrentInputTarget())));
@@ -623,6 +641,7 @@ LRESULT App::HandleKeyboardHook(int code, WPARAM wparam, LPARAM lparam) {
         log += std::to_wstring(vk);
         DebugLog(log);
     }
+    if (popup_hotkey) MaskChromiumMenuAlt(foreground, settings_.hotkey_modifiers);
     (popup_hotkey ? popup_hook_time_ : continuous_hook_time_) = event->time;
     if (HotkeyShouldTrackHandledKeyUp(true, vk)) {
         hook_hotkey_down_ = true;
