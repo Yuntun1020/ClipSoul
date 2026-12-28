@@ -4,6 +4,7 @@
 #include "ClipSoul/PopupLayout.h"
 #include "ClipSoul/ProcessElevation.h"
 #include "ClipSoul/StorageConfig.h"
+#include "ClipSoul/StartupTask.h"
 #include "ClipSoul/TextUtil.h"
 
 #include <ShlObj.h>
@@ -177,11 +178,6 @@ namespace {
 
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"ClipSoul";
-constexpr wchar_t kTaskName[] = L"ClipSoul";
-
-// 计划任务名：ClipSoul（根目录）。以管理员权限运行时用它自启，好处是不弹 UAC。
-// HKCU\...\Run 做不到这一点 —— 那里的启动项总是以发起者的普通权限运行。
-bool RunStartupTaskExists();
 
 // Full path of the running executable. GetModuleFileNameW truncates silently when the buffer is too
 // small, and the manifest declares longPathAware, so grow the buffer instead of trusting MAX_PATH.
@@ -199,66 +195,32 @@ std::wstring ModuleFilePath() {
     }
 }
 
-// Runs a command line and reports its exit code. A timeout is a failure: reading the exit code of a
-// still-running process would only return STILL_ACTIVE and be mistaken for a real error code.
-bool RunCommandAndWait(std::wstring command, DWORD timeout_ms, DWORD& exit_code) {
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
-                        &startup, &process)) {
-        return false;
-    }
-    const DWORD wait = WaitForSingleObject(process.hProcess, timeout_ms);
-    bool completed = false;
-    if (wait == WAIT_OBJECT_0) {
-        completed = GetExitCodeProcess(process.hProcess, &exit_code) != FALSE;
-    }
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return completed;
-}
-
-bool RunStartupTask(const std::wstring& executable_path) {
-    DWORD exit_code = 1;
-    return RunCommandAndWait(BuildStartupTaskCommandLine(executable_path), 5000, exit_code) && exit_code == 0;
-}
-
-bool DeleteStartupTask() {
-    std::wstring command = L"schtasks /Delete /F /TN \"" + std::wstring(kTaskName) + L"\"";
-    DWORD exit_code = 1;
-    const bool completed = RunCommandAndWait(std::move(command), 5000, exit_code);
-    // 任务本就不存在时 schtasks 返回非 0，对「关掉自启」这个意图来说算成功。
-    return (completed && exit_code == 0) || !RunStartupTaskExists();
-}
-
-bool RunStartupTaskExists() {
-    std::wstring command = L"schtasks /Query /TN \"" + std::wstring(kTaskName) + L"\"";
-    DWORD exit_code = 1;
-    return RunCommandAndWait(std::move(command), 5000, exit_code) && exit_code == 0;
-}
-
-bool RunKeyExists() {
+StartupEntryState ReadRunKey() {
     HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-        return false;
-    }
-    const bool exists =
-        RegQueryValueExW(key, kRunValue, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_QUERY_VALUE, &key);
+    if (opened == ERROR_FILE_NOT_FOUND) return StartupEntryState::Missing;
+    if (opened != ERROR_SUCCESS) return StartupEntryState::Error;
+    DWORD type = 0;
+    DWORD size = 0;
+    const LSTATUS result = RegQueryValueExW(key, kRunValue, nullptr, &type, nullptr, &size);
     RegCloseKey(key);
-    return exists;
+    if (result == ERROR_FILE_NOT_FOUND) return StartupEntryState::Missing;
+    if (result != ERROR_SUCCESS) return StartupEntryState::Error;
+    if ((type != REG_SZ && type != REG_EXPAND_SZ) || size <= sizeof(wchar_t)) {
+        return StartupEntryState::Disabled;
+    }
+    return StartupEntryState::Enabled;
 }
 
 bool SetRunKey(bool enabled) {
     if (!enabled) {
         HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
-            return true; // 键不存在 = 已经没在自启。
-        }
-        const bool ok = RegDeleteValueW(key, kRunValue) == ERROR_SUCCESS ||
-                        GetLastError() == ERROR_FILE_NOT_FOUND;
+        const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key);
+        if (opened == ERROR_FILE_NOT_FOUND) return true;
+        if (opened != ERROR_SUCCESS) return false;
+        const LSTATUS result = RegDeleteValueW(key, kRunValue);
         RegCloseKey(key);
-        return ok;
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
     }
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) !=
@@ -270,56 +232,32 @@ bool SetRunKey(bool enabled) {
         RegCloseKey(key);
         return false;
     }
+    const auto command = BuildStartupRunCommand(path);
     const bool ok =
-        RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(path.c_str()),
-                       static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+                       static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
     RegCloseKey(key);
     return ok;
 }
 
 } // namespace
 
-std::wstring BuildStartupTaskCommandLine(const std::wstring& executable_path) {
-    // 用 schtasks 而不是 Task Scheduler COM：少一层 COM 样板，也不引入 taskschd 依赖。
-    // /RL HIGHEST 就是「以最高权限运行」，/SC ONLOGON 是登录时触发。
-    //
-    // schtasks 的 /TR 值本身要是一个带引号的命令行。CreateProcess 会先解析一层，所以这里必须
-    // 写成 \"...\"：只加一层引号的话，路径含空格（Program Files）时会变成两个紧邻的引号，
-    // schtasks 解析失败，开机自启静默失效。
-    return L"schtasks /Create /F /TN \"" + std::wstring(kTaskName) + L"\" /TR \"\\\"" + executable_path +
-           L"\\\"\" /SC ONLOGON /RL HIGHEST";
-}
-
 bool SetStartWithWindows(bool enabled) {
-    if (!enabled) {
-        // 两种自启方式都清掉：用户可能先普通运行、后管理员运行，两边各留过一份。
-        const bool task_ok = DeleteStartupTask();
-        const bool key_ok = SetRunKey(false);
-        return task_ok && key_ok;
-    }
-
     const std::wstring path = ModuleFilePath();
-    if (path.empty()) {
-        return false;
-    }
-
-    if (IsProcessElevated()) {
-        // 管理员运行：用计划任务自启，登录后直接以最高权限启动，不弹 UAC。
-        // 同时清掉旧的 Run 键，避免出现两份自启。清理失败就不要建任务，否则会双份自启。
-        if (!SetRunKey(false)) {
-            return false;
-        }
-        return RunStartupTask(path);
-    }
-
-    // 普通权限：只能用 HKCU 的 Run 键。此时自启项也是普通权限 —— 这正是需要
-    // 「以管理员身份重启」的原因：提权后才能和提权程序互通输入。
-    return SetRunKey(true);
+    if (enabled && path.empty()) return false;
+    const auto snapshot = ReadStartupTask();
+    const StartupRegistrationOperations operations{
+        [&path] { return RegisterStartupTask(path); },
+        [&snapshot] { return RestoreStartupTask(snapshot); },
+        [] { return DeleteStartupTask(); },
+        [] { return SetRunKey(true); },
+        [] { return SetRunKey(false); },
+    };
+    return ApplyStartupRegistration(enabled, IsProcessElevated(), snapshot.state, operations);
 }
 
-bool GetStartWithWindows() {
-    // 计划任务或 Run 键任一存在，就算启用了自启。
-    return RunStartupTaskExists() || RunKeyExists();
+std::optional<bool> GetStartWithWindows() {
+    return ResolveStartupEnabled(ReadStartupTask().state, ReadRunKey());
 }
 
 bool RelaunchSelfElevated() {

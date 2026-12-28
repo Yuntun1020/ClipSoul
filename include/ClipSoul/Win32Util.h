@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace ClipSoul {
@@ -20,11 +21,8 @@ bool IsSystemDarkTheme();
 // Drops the cached answer; call when the shell reports a personalization change.
 void InvalidateSystemDarkTheme();
 bool SetStartWithWindows(bool enabled);
-bool GetStartWithWindows();
-// Builds the schtasks /Create command line used for elevated autostart. Exposed so the nested
-// quoting of the /TR value can be unit tested: a missing escape silently breaks autostart for any
-// executable path that contains spaces.
-std::wstring BuildStartupTaskCommandLine(const std::wstring& executable_path);
+// Unknown means access or a service query failed; it must not overwrite the saved preference.
+std::optional<bool> GetStartWithWindows();
 std::wstring KindLabel(int kind);
 
 // Relaunches this executable through the "runas" verb. Returns false when the user declines UAC.

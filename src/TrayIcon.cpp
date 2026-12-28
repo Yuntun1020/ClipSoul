@@ -10,36 +10,39 @@ TrayIcon::~TrayIcon() {
 }
 
 bool TrayIcon::Add(HWND hwnd, UINT callback_message) {
-    data_ = {};
+    if (data_.hWnd != hwnd || data_.uCallbackMessage != callback_message) Remove();
+    if (added_) return true;
     data_.cbSize = sizeof(data_);
     data_.hWnd = hwnd;
     data_.uID = 1;
     data_.uFlags = NIF_MESSAGE | NIF_TIP | NIF_ICON;
     data_.uCallbackMessage = callback_message;
-    const int icon_size = GetSystemMetrics(SM_CXSMICON);
-    data_.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_CLIPSOUL_APP),
-                                                IMAGE_ICON, icon_size, icon_size, LR_DEFAULTCOLOR));
     if (!data_.hIcon) {
-        data_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        const int icon_size = GetSystemMetrics(SM_CXSMICON);
+        data_.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_CLIPSOUL_APP),
+                                                  IMAGE_ICON, icon_size, icon_size, LR_DEFAULTCOLOR));
+        owns_icon_ = data_.hIcon != nullptr;
+        if (!data_.hIcon) data_.hIcon = LoadIconW(nullptr, IDI_APPLICATION); // Shared: do not destroy.
     }
     wcscpy_s(data_.szTip, L"ClipSoul");
-    added_ = Shell_NotifyIconW(NIM_ADD, &data_) == TRUE;
+    added_ = notify_icon_(NIM_ADD, &data_) == TRUE;
     if (added_) {
         data_.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &data_);
+        notify_icon_(NIM_SETVERSION, &data_);
     }
     return added_;
 }
 
 void TrayIcon::Remove() {
     if (added_) {
-        Shell_NotifyIconW(NIM_DELETE, &data_);
+        notify_icon_(NIM_DELETE, &data_);
         added_ = false;
     }
-    if (data_.hIcon) {
+    if (data_.hIcon && owns_icon_) {
         DestroyIcon(data_.hIcon);
-        data_.hIcon = nullptr;
     }
+    data_ = {};
+    owns_icon_ = false;
 }
 
 void TrayIcon::ShowMenu(HWND hwnd, POINT point, bool paused, bool elevated) {

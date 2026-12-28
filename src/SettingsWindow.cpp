@@ -637,6 +637,7 @@ void SettingsWindow::LoadToControls() {
     }
     storage_path_ = app_.StorageDirectory().wstring();
     storage_save_failed_ = false;
+    startup_save_failed_ = false;
     save_message_ = L"修改后点击保存";
     save_message_ok_ = false;
     paused_ = settings.paused;
@@ -669,6 +670,7 @@ void SettingsWindow::LoadToControls() {
 }
 
 bool SettingsWindow::SaveFromControls() {
+    startup_save_failed_ = false;
     if (limit_edit_) {
         const int length = GetWindowTextLengthW(limit_edit_);
         std::wstring value(static_cast<size_t>(length) + 1, L'\0');
@@ -695,7 +697,12 @@ bool SettingsWindow::SaveFromControls() {
     settings.continuous_paste_hotkey_vk = continuous_paste_hotkey_vk_;
     settings.theme_mode = theme_mode_;
     settings.popup_resizable = popup_resizable_;
-    app_.SaveSettings(settings);
+    if (!app_.SaveSettings(settings)) {
+        startup_save_failed_ = true;
+        startup_ = app_.Settings().start_with_windows;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return false;
+    }
     const auto storage_dir = std::filesystem::path(storage_path_);
     if (storage_dir.empty() || !app_.SaveStorageDirectory(storage_dir)) {
         storage_save_failed_ = true;
@@ -1877,7 +1884,8 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
                 SetSaveMessage(L"✓ 已保存", true);
                 SetTimer(hwnd_, kSettingsSaveCloseTimer, kSettingsSaveCloseDelayMs, nullptr);
             } else {
-                SetSaveMessage(storage_save_failed_ ? L"存储位置保存失败" : L"快捷键被占用", false);
+                SetSaveMessage(startup_save_failed_ ? L"自启设置失败，请尝试以管理员身份运行" :
+                    storage_save_failed_ ? L"存储位置保存失败" : L"快捷键被占用", false);
             }
             return 0;
         case kTargetPause: TogglePause(); return 0;

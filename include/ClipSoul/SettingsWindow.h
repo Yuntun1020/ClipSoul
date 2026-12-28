@@ -90,6 +90,7 @@ private:
     std::wstring storage_path_;
     std::wstring save_message_;
     bool storage_save_failed_ = false;
+    bool startup_save_failed_ = false;
     bool save_message_ok_ = false;
     bool paused_ = false;
     bool startup_ = false;

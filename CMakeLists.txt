@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(ClipSoul VERSION 2.1.1 LANGUAGES CXX)
+project(ClipSoul VERSION 2.1.2 LANGUAGES CXX)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -24,8 +24,10 @@ add_library(clipsoul_core
     src/PopupLayout.cpp
     src/ProcessElevation.cpp
     src/SingleInstance.cpp
+    src/StartupTask.cpp
     src/StorageConfig.cpp
     src/TextUtil.cpp
+    src/TrayIcon.cpp
 )
 
 target_include_directories(clipsoul_core PUBLIC
@@ -45,6 +47,12 @@ endif()
 
 target_link_libraries(clipsoul_core PUBLIC
     winsqlite3
+    taskschd
+    ole32
+    oleaut32
+    advapi32
+    shell32
+    user32
 )
 
 add_executable(clipsoul WIN32
@@ -59,7 +67,6 @@ add_executable(clipsoul WIN32
     src/popup/PopupWin32Helpers.cpp
     src/popup/PromptDialogs.cpp
     src/SettingsWindow.cpp
-    src/TrayIcon.cpp
     src/Win32Util.cpp
     src/main.cpp
 )
@@ -98,6 +105,8 @@ add_executable(clipsoul_tests
     tests/PasteModelTests.cpp
     tests/PopupLayoutTests.cpp
     tests/SingleInstanceTests.cpp
+    tests/StartupTaskTests.cpp
+    tests/TrayIconTests.cpp
     tests/TextUtilTests.cpp
     tests/test_main.cpp
 )

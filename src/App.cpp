@@ -31,6 +31,8 @@ void MaskChromiumMenuAlt(HWND target, unsigned modifiers) {
 
 constexpr wchar_t kAppWindowClass[] = L"ClipSoul.HiddenAppWindow";
 constexpr UINT_PTR kClipboardCaptureTimer = 1;
+constexpr UINT_PTR kTrayRetryTimer = 2;
+constexpr UINT kTrayRetryDelayMs = 2000;
 // Wait a moment after WM_CLIPBOARDUPDATE before reading: many apps (Office, browsers, IDEs) fire
 // several updates per copy and keep the clipboard open while still rendering formats.
 constexpr UINT kClipboardCaptureDelayMs = 30;
@@ -90,7 +92,9 @@ int App::Run(int) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
-    return static_cast<int>(message.wParam);
+    const int exit_code = static_cast<int>(message.wParam);
+    Shutdown();
+    return exit_code;
 }
 
 bool App::Initialize() {
@@ -131,6 +135,10 @@ bool App::Initialize() {
             return fail(L"创建后台消息窗口失败");
         }
         taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
+        if (taskbar_created_message_ != 0) {
+            // Explorer is normally unelevated; allow its recovery broadcast in administrator mode.
+            ChangeWindowMessageFilterEx(hwnd_, taskbar_created_message_, MSGFLT_ALLOW, nullptr);
+        }
 
         storage_dir_ = LoadStorageDir();
         store_.Open(storage_dir_ / L"clipsoul.db");
@@ -138,17 +146,17 @@ bool App::Initialize() {
         // The registry/task is the source of truth for autostart: an uninstaller or another tool may
         // have removed the entry behind our back. Only write when it actually differs, so a normal
         // start no longer rewrites the settings table (and runs a trim) on every launch.
-        const bool start_with_windows = GetStartWithWindows();
+        const auto start_with_windows = GetStartWithWindows();
         ApplyAppSettingsDefaults(settings_);
-        if (settings_.start_with_windows != start_with_windows) {
-            settings_.start_with_windows = start_with_windows;
+        if (start_with_windows && settings_.start_with_windows != *start_with_windows) {
+            settings_.start_with_windows = *start_with_windows;
             store_.SaveSettings(settings_);
         }
-        if (start_with_windows && IsProcessElevated()) {
+        if (start_with_windows.value_or(false) && IsProcessElevated()) {
             // 自启项存在、而且这次是以管理员身份运行：顺手把它升级成「最高权限」的计划任务。
             // 否则它会继续以普通权限开机启动，用户就还得每次手动以管理员身份运行。
             // 失败也不影响本次运行，只是自启仍是普通权限。
-            SetStartWithWindows(true);
+            if (!SetStartWithWindows(true)) DebugLog(L"autostart task upgrade failed; previous entry retained");
         }
 
         capture_ = std::make_unique<ClipboardCapture>(storage_dir_ / L"cache");
@@ -166,7 +174,7 @@ bool App::Initialize() {
         InstallKeyboardHook();
         RefreshHotkeyRegistration();
         DebugLog(L"app initialized");
-        tray_.Add(hwnd_, WM_CLIPSOUL_TRAY);
+        EnsureTrayIcon();
         return true;
     } catch (const std::exception& ex) {
         initialization_error_ = L"初始化异常: ";
@@ -243,6 +251,7 @@ void App::UninstallKeyboardHook() {
 void App::Shutdown() {
     UninstallKeyboardHook();
     if (hwnd_) {
+        KillTimer(hwnd_, kTrayRetryTimer);
         UnregisterHotKey(hwnd_, HOTKEY_ID_POPUP);
         UnregisterHotKey(hwnd_, HOTKEY_ID_CONTINUOUS_PASTE);
     }
@@ -262,10 +271,17 @@ void App::TogglePaused() {
     store_.SaveSettings(settings_);
 }
 
-void App::SaveSettings(const AppSettings& settings) {
+bool App::SaveSettings(const AppSettings& settings) {
+    if (!SetStartWithWindows(settings.start_with_windows)) {
+        // A partial cleanup or denied registration must not be displayed as a successful save.
+        if (const auto actual = GetStartWithWindows()) {
+            settings_.start_with_windows = *actual;
+            store_.SaveSettings(settings_);
+        }
+        return false;
+    }
     settings_ = settings;
     store_.SaveSettings(settings_);
-    SetStartWithWindows(settings_.start_with_windows);
     if (!RefreshHotkeyRegistration()) {
         // Registration can fail when another program owns the chord. The keyboard hook still works
         // in most cases, but the user deserves to know why their shortcut may not respond first.
@@ -275,6 +291,15 @@ void App::SaveSettings(const AppSettings& settings) {
                     L"ClipSoul", MB_OK | MB_ICONWARNING);
     }
     RefreshPopupTheme();
+    return true;
+}
+
+void App::EnsureTrayIcon() {
+    if (tray_.Add(hwnd_, WM_CLIPSOUL_TRAY)) {
+        KillTimer(hwnd_, kTrayRetryTimer);
+    } else {
+        SetTimer(hwnd_, kTrayRetryTimer, kTrayRetryDelayMs, nullptr);
+    }
 }
 
 void App::ClearHistory() {
@@ -391,8 +416,12 @@ void App::CaptureClipboard() {
             if (monitor_.IsRecentSelfWriteContent(content->content_hash)) {
                 return;
             }
-            if (store_.Add(*content) && popup_) {
-                popup_->Refresh();
+            if (store_.Add(*content)) {
+                // Only accepted external copies restart the sequence; self-writes return above.
+                continuous_paste_.RestartFromCopy(content->content_hash);
+                if (popup_) {
+                    popup_->Refresh();
+                }
             }
             return;
         }
@@ -436,6 +465,8 @@ std::optional<int64_t> App::SelectedPopupItemId() const {
 
 void App::OnContinuousPasteHotkey(HWND target) {
     if (popup_ && popup_->IsVisible()) {
+        // The visible selection takes precedence, including after a copy while the popup was open.
+        continuous_paste_.Reset();
         popup_->PasteSelectedForContinuousPaste();
         return;
     }
@@ -678,12 +709,13 @@ void App::RestartElevated() {
     UnregisterHotKey(hwnd_, HOTKEY_ID_POPUP);
     UnregisterHotKey(hwnd_, HOTKEY_ID_CONTINUOUS_PASTE);
     UninstallKeyboardHook();
+    KillTimer(hwnd_, kTrayRetryTimer);
     tray_.Remove();
     if (!RelaunchSelfElevated()) {
         // 用户在 UAC 里点了「否」：把刚才拆掉的东西装回去，程序继续以普通权限运行。
         InstallKeyboardHook();
         RefreshHotkeyRegistration();
-        tray_.Add(hwnd_, WM_CLIPSOUL_TRAY);
+        EnsureTrayIcon();
         MessageBoxW(hwnd_,
                     L"未能以管理员身份重启。\n\n"
                     L"如果你不需要在游戏或管理员程序里使用剪贴板，可以忽略此项。",
@@ -713,6 +745,7 @@ void App::OnCommand(WPARAM wparam) {
         RestartElevated();
         break;
     case ID_TRAY_EXIT:
+        KillTimer(hwnd_, kTrayRetryTimer);
         tray_.Remove();
         PostQuitMessage(0);
         break;
@@ -723,7 +756,7 @@ LRESULT App::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
     if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
         // Explorer restarted: the notification area lost our icon, add it again.
         tray_.Remove();
-        tray_.Add(hwnd_, WM_CLIPSOUL_TRAY);
+        EnsureTrayIcon();
         return 0;
     }
     HWND foreground = GetForegroundWindow();
@@ -735,6 +768,11 @@ LRESULT App::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
         OnClipboardUpdate();
         return 0;
     case WM_TIMER:
+        if (wparam == kTrayRetryTimer) {
+            if (tray_.NeedsRetry()) EnsureTrayIcon();
+            else KillTimer(hwnd_, kTrayRetryTimer);
+            return 0;
+        }
         if (wparam == kClipboardCaptureTimer) {
             CaptureClipboard();
             return 0;

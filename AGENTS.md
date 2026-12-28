@@ -1,51 +1,41 @@
-# ClipSoul — agent notes
+# Repository Guidelines
 
-## Code graph
+## Project Structure & Module Organization
 
-This project has a CodeGraph index at `.codegraph/` (built by
-[codegraph](https://github.com/colbymchenry/codegraph), auto-synced while a
-`codegraph serve --mcp` process is running, e.g. any pi session in this
-directory).
+ClipSoul is a Windows clipboard-history application using C++20, Win32, Direct2D, and Windows SQLite. Shared logic builds as `clipsoul_core`; the desktop application builds as `clipsoul`.
 
-**Prefer graph queries over grep/read loops for structural questions.** The
-graph already knows every symbol, call edge, and import in the 54 files under
-`src/`, `include/`, and `tests/`.
+- `include/ClipSoul/`: shared headers, generally paired with implementations in `src/`.
+- `src/`: application, clipboard, persistence, and window code; `src/popup/` contains private popup helpers.
+- `tests/`: unit tests and the custom test harness.
+- `assets/`: application icons; `docs/`: screenshots, release notes, and design specifications.
+- `CMakeLists.txt`: source lists, compiler settings, targets, and test registration.
 
-### Use these (accurate on this C++ codebase)
+## Build, Test, and Development Commands
 
-| Question | Command |
-|---|---|
-| Where is symbol X, show me its source + who calls it | `codegraph node "<Name>"` |
-| Who calls X | `codegraph callers "<Name>"` |
-| What does X call | `codegraph callees "<Name>"` |
-| What breaks if I change X | `codegraph impact "<Name>" -d 2` |
-| Which tests cover a change | `git diff --name-only HEAD \| codegraph affected --stdin` |
-| What's relevant before starting a task | `codegraph context "<task description>" -n 5` |
-| Find symbols by name fragment | `codegraph query "<fragment>" -l 10` |
+Use Windows, Visual Studio 2022/MSVC, and CMake 3.25+. Run from the repository root:
 
-In an MCP-capable session, `codegraph_explore` is the equivalent single tool.
-Treat its returned source as already read — do not re-read those files.
+```powershell
+cmake -S . -B build
+cmake --build build --config Release --target clipsoul
+.\build\Release\clipsoul.exe
+cmake --build build --config Release --target clipsoul_tests
+ctest --test-dir build -C Release --output-on-failure
+```
 
-### Avoid / caveats
+These configure the build, compile and launch the application, then compile and run tests. For direct test output, run `.\build\Release\clipsoul_tests.exe`.
 
-- **`codegraph explore` ranks poorly on this repo.** It returns unrelated
-  symbols (e.g. `GetStartWithWindows`, `HistoryStore::get`) for questions like
-  "how does paste get sent to the target window". Use it only for broad
-  surveying, never for pinpointing. Fall back to `query` / `node`.
-- **Use bare method names, not `Class::Method`.** `codegraph callers
-  "SendPaste"` works; `codegraph callers "PasteController::Paste"` fails with
-  "symbol not found". Disambiguate same-named methods with `-f <file>`.
-- **Auto-sync requires a live MCP server.** Edits made with no pi session
-  running stay pending until the next session starts (connect-time
-  reconciliation) or you run `codegraph sync` manually.
-- **Only this checkout is indexed.** The git worktrees under
-  `ClipSoul-main-worktrees/` have no `.codegraph/` — run `codegraph init`
-  there if you work in one.
-- **`.codegraph/` is local machine state.** Its own `.gitignore` keeps the
-  SQLite DB out of git; only `.codegraph/.gitignore` is meant to be committed.
+## Coding Style & Naming Conventions
 
-## Build & test
+Follow surrounding C++20 code: four-space indentation, same-line opening braces, `#pragma once` headers, and the `ClipSoul` namespace. Use PascalCase for types and functions, snake_case for variables and fields, and descriptive filenames such as `HistoryStore.cpp`. Keep private helpers in anonymous namespaces. Preserve Unicode Windows APIs and wide strings. No repository-wide formatter or linter configuration is present.
 
-- CMake project (`CMakeLists.txt`), Windows/Win32 API.
-- Tests live in `tests/` (e.g. `HistoryStoreTests.cpp`, `AppSettingsTests.cpp`).
-- `codegraph affected` resolves which of them are impacted by a source change.
+## Testing Guidelines
+
+Use `tests/TestHarness.h` with `TEST_CASE`, `REQUIRE`, and `REQUIRE_EQ`. Name files `<Module>Tests.cpp` and cases after observable behavior, such as `MultiPastePayloadCombinesTextAndLinksInListOrder`. Register new test files in `CMakeLists.txt`. Add regression coverage for behavior changes and run the suite; no numeric coverage threshold is configured. Manually verify affected popup, hotkey, and paste interactions.
+
+## Commit & Pull Request Guidelines
+
+Recent commits use `feat:`, `fix:`, `docs:`, `chore:`, and `release:` prefixes, often with Chinese descriptions. Keep commits focused. PRs should explain the behavior change, link relevant issues, record validation, and include screenshots for UI changes.
+
+## Agent & Local Data Guidance
+
+For structural queries, prefer the local CodeGraph index: `codegraph node "SendPaste"` or `codegraph impact "SendPaste" -d 2`. Use bare method names; `explore` ranks poorly here. Run `codegraph sync` when no live MCP server maintains the index. Worktrees need their own index. Keep generated builds, graph databases, clipboard databases, and cached clipboard content out of commits.

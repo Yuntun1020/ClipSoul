@@ -34,7 +34,7 @@ public:
     ~App();
     int Run(int show_command);
     void TogglePaused();
-    void SaveSettings(const AppSettings& settings);
+    bool SaveSettings(const AppSettings& settings);
     void ClearHistory();
     void ShowSettings();
     AppSettings Settings() const;
@@ -55,6 +55,7 @@ private:
     // partially initialised instance (e.g. popup creation failed).
     void Shutdown();
     void DebugLog(std::wstring_view message) const;
+    void EnsureTrayIcon();
     void OnClipboardUpdate();
     void CaptureClipboard();
     void OnHotkey(HWND target);
