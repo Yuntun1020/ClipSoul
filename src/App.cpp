@@ -3,6 +3,7 @@
 #include "ClipSoul/Hotkey.h"
 #include "ClipSoul/ProcessElevation.h"
 #include "ClipSoul/Win32Util.h"
+#include "ClipSoul/Update.h"
 
 #include <commctrl.h>
 
@@ -60,6 +61,12 @@ std::wstring HexWindow(HWND hwnd) {
 }
 
 App* App::keyboard_hook_app_ = nullptr;
+
+void App::ExitForUpdate() {
+    KillTimer(hwnd_, kTrayRetryTimer);
+    tray_.Remove();
+    PostQuitMessage(0);
+}
 
 App::App(HINSTANCE instance)
     : instance_(instance),
@@ -175,6 +182,7 @@ bool App::Initialize() {
         RefreshHotkeyRegistration();
         DebugLog(L"app initialized");
         EnsureTrayIcon();
+        CompleteUpdateStartup();
         return true;
     } catch (const std::exception& ex) {
         initialization_error_ = L"初始化异常: ";

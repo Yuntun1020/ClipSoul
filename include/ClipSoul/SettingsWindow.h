@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include "ClipSoul/Update.h"
 
 #include <memory>
 #include <future>
@@ -38,6 +39,9 @@ public:
 private:
     void LoadToControls();
     std::future<std::wstring> update_check_;
+    std::future<UpdateDownloadResult> update_download_;
+    std::shared_ptr<UpdateProgress> update_progress_;
+    bool UpdateBusy() const { return update_check_.valid() || update_download_.valid(); }
     std::wstring available_tag_;
     std::wstring update_status_ = L"软件更新";
     bool SaveFromControls();

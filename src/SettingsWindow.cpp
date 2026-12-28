@@ -461,6 +461,7 @@ SettingsWindow::SettingsWindow(HINSTANCE instance, App& app)
       app_(app) {}
 
 SettingsWindow::~SettingsWindow() {
+    if (update_progress_) update_progress_->cancelled = true;
     if (limit_edit_font_) {
         DeleteObject(limit_edit_font_);
         limit_edit_font_ = nullptr;
@@ -949,7 +950,7 @@ void SettingsWindow::RefreshHoverFromCursor() {
     const int logical_x = MulDiv(cursor.x, 96, scale);
     const int logical_y = MulDiv(cursor.y, 96, scale);
     SetHoverTarget(HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y), scroll_offset_,
-                                 size_reset_target_visible_, update_check_.valid(), !available_tag_.empty()));
+                                 size_reset_target_visible_, UpdateBusy(), !available_tag_.empty()));
 }
 
 bool SettingsWindow::PointerInsideRect(const UiRect& rect, int scroll_offset) const {
@@ -1616,9 +1617,9 @@ void SettingsWindow::Paint() {
     draw_text(update_status_, msg_format_, Rect(kContentLeft, check_box.top, check_box.left - 8, check_box.bottom),
               ink2, 1.0f);
     action_button(check_box, kTargetCheck, update_check_.valid() ? L"检查中…" : L"检查更新",
-                  false, !update_check_.valid());
-    action_button(UpdateButtonRect(rows, true), kTargetUpdate, L"更新", true,
-                  !available_tag_.empty() && !update_check_.valid());
+                  false, !UpdateBusy());
+    action_button(UpdateButtonRect(rows, true), kTargetUpdate, update_download_.valid() ? L"下载中" : L"更新", true,
+                  !available_tag_.empty() && !UpdateBusy());
     draw_row_label(rows.version, kVersionRowHeight, L"当前版本", L"", false, kContentRight);
     {
         std::wstring version(kClipSoulVersion);
@@ -1742,6 +1743,28 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
     }
     case WM_TIMER:
         if (wparam == kUpdateTimer) {
+            if (update_download_.valid()) {
+                if (update_download_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                    KillTimer(hwnd_, kUpdateTimer);
+                    UpdateDownloadResult result;
+                    try { result = update_download_.get(); }
+                    catch (...) { result.error = L"下载失败，请重试"; }
+                    if (result.package) {
+                        std::wstring error;
+                        if (StartUpdateHelper(result.package, CurrentExecutablePath(), error)) {
+                            update_status_ = L"正在替换并重启…";
+                            app_.ExitForUpdate();
+                            return 0;
+                        }
+                        update_status_ = error;
+                    } else update_status_ = result.error;
+                } else {
+                    const int percent = update_progress_->percent;
+                    update_status_ = percent >= 0 ? L"正在下载 " + std::to_wstring(percent) + L"%" : L"正在下载并校验…";
+                }
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (!update_check_.valid()) { KillTimer(hwnd_, kUpdateTimer); return 0; }
             if (update_check_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return 0;
             KillTimer(hwnd_, kUpdateTimer);
@@ -1839,7 +1862,7 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int logical_x = MulDiv(point.x, 96, scale);
         const int logical_y = MulDiv(point.y, 96, scale);
         const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
-            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
+            scroll_offset_, size_reset_target_visible_, UpdateBusy(), !available_tag_.empty());
         const bool hand = IsInteractiveTarget(target) && target != kTargetLimit;
         SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
         return TRUE;
@@ -1849,7 +1872,7 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int logical_x = MulDiv(GET_X_LPARAM(lparam), 96, scale);
         const int logical_y = MulDiv(GET_Y_LPARAM(lparam), 96, scale);
         const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
-            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
+            scroll_offset_, size_reset_target_visible_, UpdateBusy(), !available_tag_.empty());
         pressed_target_ = target;
         if (target == kTargetLimit) {
             SetFocus(limit_edit_);
@@ -1867,7 +1890,7 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         const int logical_x = MulDiv(GET_X_LPARAM(lparam), 96, scale);
         const int logical_y = MulDiv(GET_Y_LPARAM(lparam), 96, scale);
         const int target = HitTestTarget(static_cast<float>(logical_x), static_cast<float>(logical_y),
-            scroll_offset_, size_reset_target_visible_, update_check_.valid(), !available_tag_.empty());
+            scroll_offset_, size_reset_target_visible_, UpdateBusy(), !available_tag_.empty());
         const int pressed = pressed_target_;
         pressed_target_ = 0;
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1905,7 +1928,7 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
         case kTargetThemeLight: SetThemeMode(1); return 0;
         case kTargetThemeDark: SetThemeMode(2); return 0;
         case kTargetCheck: {
-            if (update_check_.valid()) return 0;
+            if (UpdateBusy()) return 0;
             available_tag_.clear();
             update_status_ = L"检查失败，请重试";
             if (SetTimer(hwnd_, kUpdateTimer, 100, nullptr)) {
@@ -1921,12 +1944,24 @@ LRESULT SettingsWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case kTargetUpdate: {
-            if (available_tag_.empty() || update_check_.valid()) return 0;
-            const auto url = std::wstring(kClipSoulProjectUrl) + L"/releases/download/" +
-                             available_tag_ + L"/ClipSoul.exe";
-            const auto result = ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            update_status_ = reinterpret_cast<INT_PTR>(result) > 32 ?
-                L"请在浏览器查看下载" : L"无法打开浏览器";
+            if (available_tag_.empty() || UpdateBusy()) return 0;
+            if (!SetTimer(hwnd_, kUpdateTimer, 100, nullptr)) return 0;
+            try {
+                update_progress_ = std::make_shared<UpdateProgress>();
+                const auto progress = update_progress_;
+                const auto tag = available_tag_;
+                const auto target = std::filesystem::path(CurrentExecutablePath());
+                std::packaged_task<UpdateDownloadResult()> task([tag, target, progress] {
+                    return DownloadUpdate(tag, target, progress);
+                });
+                auto result = task.get_future();
+                std::thread(std::move(task)).detach();
+                update_download_ = std::move(result);
+                update_status_ = L"正在下载并校验…";
+            } catch (...) {
+                KillTimer(hwnd_, kUpdateTimer);
+                update_status_ = L"无法开始更新，请重试";
+            }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }

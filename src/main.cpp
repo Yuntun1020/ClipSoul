@@ -1,8 +1,10 @@
 #include "ClipSoul/App.h"
 #include "ClipSoul/SingleInstance.h"
 #include "ClipSoul/Win32Util.h"
+#include "ClipSoul/Update.h"
 
 int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    if (const auto helper_result = ClipSoul::HandleUpdateCommandLine()) return *helper_result;
     ClipSoul::EnableDpiAwareness();
     ClipSoul::SingleInstanceLock lock(L"Local\\ClipSoul.SingleInstance");
     if (lock.AlreadyRunning()) {

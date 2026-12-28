@@ -44,6 +44,7 @@ public:
     void RefreshPopupTheme();
     void ResetPopupSize();
     void RefreshThemeForSystemChange();
+    void ExitForUpdate();
 
 private:
     bool Initialize();

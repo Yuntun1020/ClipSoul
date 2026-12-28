@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(ClipSoul VERSION 2.1.2 LANGUAGES CXX)
+project(ClipSoul VERSION 2.2.0 LANGUAGES CXX)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -28,6 +28,7 @@ add_library(clipsoul_core
     src/StorageConfig.cpp
     src/TextUtil.cpp
     src/TrayIcon.cpp
+    src/Update.cpp
 )
 
 target_include_directories(clipsoul_core PUBLIC
@@ -53,6 +54,9 @@ target_link_libraries(clipsoul_core PUBLIC
     advapi32
     shell32
     user32
+    winhttp
+    bcrypt
+    version
 )
 
 add_executable(clipsoul WIN32
@@ -107,6 +111,7 @@ add_executable(clipsoul_tests
     tests/SingleInstanceTests.cpp
     tests/StartupTaskTests.cpp
     tests/TrayIconTests.cpp
+    tests/UpdateTests.cpp
     tests/TextUtilTests.cpp
     tests/test_main.cpp
 )
@@ -120,3 +125,8 @@ if(MSVC)
 endif()
 
 add_test(NAME clipsoul_tests COMMAND clipsoul_tests)
+
+# A harmless process fixture exercises updater handoff without starting the clipboard app.
+add_executable(clipsoul_update_test_host tests/UpdateTestHost.cpp src/ClipSoulResources.rc)
+target_link_libraries(clipsoul_update_test_host PRIVATE clipsoul_core)
+add_dependencies(clipsoul_tests clipsoul_update_test_host)
